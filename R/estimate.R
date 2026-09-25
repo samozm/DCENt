@@ -41,9 +41,15 @@ NULL
 #' }
 #' @export  
 estimate <- function(X,y,Z,n0,k0,t0,algo=2,
-                      max_itr=200,convergence_cutoff=5*(10^(-5)),
+                      max_itr=200,convergence_cutoff=(10^(-3)),
                       REML=FALSE,verbose=FALSE,timings=FALSE,
-                      n_fold=5,seed=1121,n_threads=1,threshold=NA)
+                      n_fold=5,
+                      seed=1121,
+                      n_threads=1,
+                      threshold=NA,
+                      n_burn=10,
+                      burn_in_tol=0.01,
+                      algo_version=1)
 {
   startTime <- proc.time()
   V_nonzeros_pct <- 0
@@ -63,16 +69,19 @@ estimate <- function(X,y,Z,n0,k0,t0,algo=2,
     } else {
       custom_theta = T
     }
-
-    res <- estimate_DEbeta(X,y,masterZ,MAP,n0,k0,t0,threshold,max_itr,convergence_cutoff,REML,verbose,timings,n_fold=n_fold,custom_theta=custom_theta,n_threads=n_threads,seed=seed) 
+    burn_in_patience=2
+    res <- estimate_DEbeta(X,y,masterZ,MAP,n0,k0,t0,threshold,max_itr,n_burn,convergence_cutoff,REML,verbose,timings,n_fold=n_fold,custom_theta=custom_theta,n_threads=n_threads,seed=seed) 
     #a2.estimate_DEbeta(X,y,Z,n0,k0,t0,max_itr,covtype,idx)
     sigma <- res$sigma
+    n_corrections <- res$n_corrections
   }
   else if(algo==1)
   {
-    res <- estimate_all(X,y,masterZ,MAP,n0,k0,t0,max_itr,convergence_cutoff,REML,n_fold,timings=timings,verbose=verbose,seed=seed)
+    #res <- estimate_all(X,y,masterZ,MAP,n0,k0,t0,max_itr,convergence_cutoff,REML,n_fold,timings=timings,verbose=verbose,seed=seed)
+    res <- estimate_all(X,y,masterZ,MAP,n0,k0,t0,verbose)
     sigma <- 0
     V_nonzeros_pct <- res$V_nonzeros_pct
+    n_corrections <- 0
   }
   
   exeTimeClass <- proc.time() - startTime
@@ -82,7 +91,8 @@ estimate <- function(X,y,Z,n0,k0,t0,algo=2,
               converged=res$converged,sigma=sigma,n_iter=res$n_iter,
               all_err=res$all_err,MAP=res$MAP,
               V_nonzeros_pct=V_nonzeros_pct,
-              threshold=threshold)
+              threshold=threshold,
+              n_corrections=n_corrections)
   if(algo == 2)
   {
     retlist$b <- res$b
@@ -141,7 +151,10 @@ estimate_masterZ <- function(X,y,masterZ,MAP,n0,k0,t0,algo=2,max_itr=200,converg
   }
   else if(algo==1)
   {
-    print("not implemented for algo 1 yet")
+    res <- estimate_all(X,y,masterZ,MAP,n0,k0,t0,verbose)
+    sigma <- 0
+    V_nonzeros_pct <- res$V_nonzeros_pct
+    n_corrections <- 0
   }
   
   exeTimeClass <- proc.time() - startTime
@@ -218,6 +231,11 @@ build_map_and_masterZ <- function(Z_in) {
       }
     }
   }
+
+  for (l in 1:k) {
+    row_seq <- ((l - 1) * t + 1):(l * t)
+    masterZ[row_seq, 2 * l] <- (times - mean(times))
+  }
   
-  return(list(masterZ = masterZ, MAP = MAP, k=k, t=t))
+  return(list(masterZ = masterZ, MAP = MAP, k=k, t=t, times=times))
 }

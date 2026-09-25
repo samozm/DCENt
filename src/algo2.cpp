@@ -1,16 +1,16 @@
-#define STRICT_R_HEADERS
+/* #define STRICT_R_HEADERS
 #include "utils.h"
 #include <chrono>
 
-/*  
-******************************************************************************
-******************************************************************************
-************ EVERY SUBJECT MUST HAVE ALL NODES AT AT LEAST 1 TIME ************
-************                 OR AT LEAST A COLUMN                 ************
-************         (ALL MATRICES NEED TO HAVE WIDTH 2K)         ************
-******************************************************************************
-******************************************************************************
-*/
+  
+//******************************************************************************
+//******************************************************************************
+//************ EVERY SUBJECT MUST HAVE ALL NODES AT AT LEAST 1 TIME ************
+//************                 OR AT LEAST A COLUMN                 ************
+//************         (ALL MATRICES NEED TO HAVE WIDTH 2K)         ************
+//******************************************************************************
+//******************************************************************************
+
 
 Eigen::VectorXd Zbcalc(const Eigen::MatrixXd & Zt, 
                        const Eigen::VectorXd & b, 
@@ -705,6 +705,7 @@ int a2_initial_estimates(const Eigen::MatrixXd & X, const Eigen::VectorXd & y,
 //' @param k Integer. Number of nodes or spatial features.
 //' @param t Integer. Number of time points per subject.
 //' @param theta Numeric matrix. Initial thresholding parameters for cross-validation.
+//' @param n_burn Integer. unused, ignored.
 //' @param max_itr Integer. Maximum number of block-coordinate descent iterations. Default is 250.
 //' @param convergence_cutoff Numeric. Change in error required to declare convergence. Default is 0.0001.
 //' @param REML Logical. If TRUE, uses Restricted Maximum Likelihood for variance estimation. Default is FALSE.
@@ -738,6 +739,7 @@ Rcpp::List estimate_DEbeta(const Eigen::Map<Eigen::MatrixXd> X,
                            int n, int k, int t,
                            Eigen::ArrayXXd theta,
                            int max_itr=250, 
+                           int n_burn=0, //unused
                            double convergence_cutoff=0.0001,
                            bool REML=false,
                            bool verbose=false,
@@ -909,4 +911,4 @@ Rcpp::List estimate_DEbeta(const Eigen::Map<Eigen::MatrixXd> X,
            Rcpp::Named("threshold")=theta,
            Rcpp::Named("MAP")=MAP,
            Rcpp::Named("b") = b));
-}
+} */

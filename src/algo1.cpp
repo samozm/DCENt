@@ -1,4 +1,4 @@
-#define STRICT_R_HEADERS
+/* #define STRICT_R_HEADERS
 #define EIGEN_PERMANENTLY_DISABLE_STUPID_WARNINGS
 #include "utils.h"
 #include <chrono>
@@ -15,10 +15,10 @@ void estimate_V(const Eigen::MatrixXd & X, const Eigen::VectorXd & y,
     for(int i = 0; i<n; ++i)
     {
         int kt0 = map_idxs[i].size();
-        /*for(int j=0; j < kt0; ++ j)
-        {
-            R(i,map_idxs[i][j]) = r0(current+j);
-        }*/
+        //for(int j=0; j < kt0; ++ j)
+        //{
+        //    R(i,map_idxs[i][j]) = r0(current+j);
+        //}
         R(i,map_idxs[i]) = r0.segment(current, kt0);
         current += kt0;
     }
@@ -362,10 +362,10 @@ int initial_estimates(const Eigen::MatrixXd & X,
         //std::vector<int> idxs;
         //std::vector<int> waste;
         //find_all(MAP(i,Eigen::all),1,idxs,waste);
-        /*for(int j=0;j<kt;++j)
-        {
-            Rt(map_idxs[i][j],i) = r_out(current + j);
-        }*/
+        //for(int j=0;j<kt;++j)
+        //{
+        //    Rt(map_idxs[i][j],i) = r_out(current + j);
+        //}
         R(i,map_idxs[i]) = r_out.segment(current, kt);
         current += kt;
     }
@@ -638,3 +638,4 @@ Rcpp::List estimate_all(const Eigen::MatrixXd & X,
            Rcpp::Named("MAP")= MAP,
            Rcpp::Named("V_nonzeros_pct") = V_nonzeros_pct));
 }
+ */
