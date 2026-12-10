@@ -459,7 +459,7 @@ void calc_b(const Eigen::MatrixXd & X,
         EZt = Zti_view* EInvRow.asDiagonal();
         ZEEZ.noalias() += EZt * EZt.transpose();
 
-        // 4. Vectorized square and multiply (No dense matrix math)
+        // Vectorized square and multiply (No dense matrix math)
         EtInvr0 = EInvRow.array().square().transpose() * r0.segment(cnt, kt).array(); // kt x 1 vector
 
         ZiEtInvr0.noalias() = Zti_view * EtInvr0; // 2k x 1 vector
@@ -1664,6 +1664,6 @@ Rcpp::List estimate_DEbeta(SEXP X,
            Rcpp::Named("b") = b,
            Rcpp::Named("n_burn_actual") = n_burn_actual,
            Rcpp::Named("D_PSD") = PSD_D,
-		   Rcpp::Named("D_min_ev")=min_eigenvalue,
-		   Rcpp::Named("delta")=delta_used));
+           Rcpp::Named("D_min_ev")=min_eigenvalue,
+           Rcpp::Named("delta")=delta_used));
 }
