@@ -11,70 +11,55 @@ Rcpp::Rostream<true>&  Rcpp::Rcout = Rcpp::Rcpp_cout_get();
 Rcpp::Rostream<false>& Rcpp::Rcerr = Rcpp::Rcpp_cerr_get();
 #endif
 
-// estimate_D
-Rcpp::List estimate_D(const Eigen::MatrixXd& masterZ, const Eigen::VectorXd& E, const Eigen::MatrixXd& masterV, const std::vector<std::vector<int>>& map_idxs, int n, int k, int t);
-RcppExport SEXP _DCENt_estimate_D(SEXP masterZSEXP, SEXP ESEXP, SEXP masterVSEXP, SEXP map_idxsSEXP, SEXP nSEXP, SEXP kSEXP, SEXP tSEXP) {
+// calc_threshold_scale_cpp
+Eigen::MatrixXd calc_threshold_scale_cpp(const Eigen::VectorXd& r0, const Eigen::MatrixXd& Zt, const Eigen::MatrixXd& Ncount, const std::vector<int>& off, const std::vector<Eigen::VectorXi>& map_idxs_kt, const std::vector<int>& include, int n, int k, int t);
+RcppExport SEXP _DCENt_calc_threshold_scale_cpp(SEXP r0SEXP, SEXP ZtSEXP, SEXP NcountSEXP, SEXP offSEXP, SEXP map_idxs_ktSEXP, SEXP includeSEXP, SEXP nSEXP, SEXP kSEXP, SEXP tSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< const Eigen::MatrixXd& >::type masterZ(masterZSEXP);
-    Rcpp::traits::input_parameter< const Eigen::VectorXd& >::type E(ESEXP);
-    Rcpp::traits::input_parameter< const Eigen::MatrixXd& >::type masterV(masterVSEXP);
-    Rcpp::traits::input_parameter< const std::vector<std::vector<int>>& >::type map_idxs(map_idxsSEXP);
+    Rcpp::traits::input_parameter< const Eigen::VectorXd& >::type r0(r0SEXP);
+    Rcpp::traits::input_parameter< const Eigen::MatrixXd& >::type Zt(ZtSEXP);
+    Rcpp::traits::input_parameter< const Eigen::MatrixXd& >::type Ncount(NcountSEXP);
+    Rcpp::traits::input_parameter< const std::vector<int>& >::type off(offSEXP);
+    Rcpp::traits::input_parameter< const std::vector<Eigen::VectorXi>& >::type map_idxs_kt(map_idxs_ktSEXP);
+    Rcpp::traits::input_parameter< const std::vector<int>& >::type include(includeSEXP);
     Rcpp::traits::input_parameter< int >::type n(nSEXP);
     Rcpp::traits::input_parameter< int >::type k(kSEXP);
     Rcpp::traits::input_parameter< int >::type t(tSEXP);
-    rcpp_result_gen = Rcpp::wrap(estimate_D(masterZ, E, masterV, map_idxs, n, k, t));
-    return rcpp_result_gen;
-END_RCPP
-}
-// estimate_E
-Rcpp::List estimate_E(const Eigen::MatrixXd& masterZ, const Eigen::MatrixXd& D, const Eigen::MatrixXd& masterV, int n, int k, int t);
-RcppExport SEXP _DCENt_estimate_E(SEXP masterZSEXP, SEXP DSEXP, SEXP masterVSEXP, SEXP nSEXP, SEXP kSEXP, SEXP tSEXP) {
-BEGIN_RCPP
-    Rcpp::RObject rcpp_result_gen;
-    Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< const Eigen::MatrixXd& >::type masterZ(masterZSEXP);
-    Rcpp::traits::input_parameter< const Eigen::MatrixXd& >::type D(DSEXP);
-    Rcpp::traits::input_parameter< const Eigen::MatrixXd& >::type masterV(masterVSEXP);
-    Rcpp::traits::input_parameter< int >::type n(nSEXP);
-    Rcpp::traits::input_parameter< int >::type k(kSEXP);
-    Rcpp::traits::input_parameter< int >::type t(tSEXP);
-    rcpp_result_gen = Rcpp::wrap(estimate_E(masterZ, D, masterV, n, k, t));
+    rcpp_result_gen = Rcpp::wrap(calc_threshold_scale_cpp(r0, Zt, Ncount, off, map_idxs_kt, include, n, k, t));
     return rcpp_result_gen;
 END_RCPP
 }
 // estimate_all
-Rcpp::List estimate_all(const Eigen::MatrixXd& X, const Eigen::VectorXd& y, const Eigen::MatrixXd& masterZ, const Eigen::MatrixXi& MAP, int n, int k, int t, int max_itr, double convergence_cutoff, bool REML, int n_fold, bool timings, bool verbose, int seed);
-RcppExport SEXP _DCENt_estimate_all(SEXP XSEXP, SEXP ySEXP, SEXP masterZSEXP, SEXP MAPSEXP, SEXP nSEXP, SEXP kSEXP, SEXP tSEXP, SEXP max_itrSEXP, SEXP convergence_cutoffSEXP, SEXP REMLSEXP, SEXP n_foldSEXP, SEXP timingsSEXP, SEXP verboseSEXP, SEXP seedSEXP) {
+Rcpp::List estimate_all(SEXP X, const Eigen::VectorXd& y, const Eigen::MatrixXd& masterZ, const Eigen::MatrixXi& MAP, int n, int k, int t, bool verbose, double gamma, int n_params, int dykstra_n_max, int n_threads, double delta);
+RcppExport SEXP _DCENt_estimate_all(SEXP XSEXP, SEXP ySEXP, SEXP masterZSEXP, SEXP MAPSEXP, SEXP nSEXP, SEXP kSEXP, SEXP tSEXP, SEXP verboseSEXP, SEXP gammaSEXP, SEXP n_paramsSEXP, SEXP dykstra_n_maxSEXP, SEXP n_threadsSEXP, SEXP deltaSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< const Eigen::MatrixXd& >::type X(XSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type X(XSEXP);
     Rcpp::traits::input_parameter< const Eigen::VectorXd& >::type y(ySEXP);
     Rcpp::traits::input_parameter< const Eigen::MatrixXd& >::type masterZ(masterZSEXP);
     Rcpp::traits::input_parameter< const Eigen::MatrixXi& >::type MAP(MAPSEXP);
     Rcpp::traits::input_parameter< int >::type n(nSEXP);
     Rcpp::traits::input_parameter< int >::type k(kSEXP);
     Rcpp::traits::input_parameter< int >::type t(tSEXP);
-    Rcpp::traits::input_parameter< int >::type max_itr(max_itrSEXP);
-    Rcpp::traits::input_parameter< double >::type convergence_cutoff(convergence_cutoffSEXP);
-    Rcpp::traits::input_parameter< bool >::type REML(REMLSEXP);
-    Rcpp::traits::input_parameter< int >::type n_fold(n_foldSEXP);
-    Rcpp::traits::input_parameter< bool >::type timings(timingsSEXP);
     Rcpp::traits::input_parameter< bool >::type verbose(verboseSEXP);
-    Rcpp::traits::input_parameter< int >::type seed(seedSEXP);
-    rcpp_result_gen = Rcpp::wrap(estimate_all(X, y, masterZ, MAP, n, k, t, max_itr, convergence_cutoff, REML, n_fold, timings, verbose, seed));
+    Rcpp::traits::input_parameter< double >::type gamma(gammaSEXP);
+    Rcpp::traits::input_parameter< int >::type n_params(n_paramsSEXP);
+    Rcpp::traits::input_parameter< int >::type dykstra_n_max(dykstra_n_maxSEXP);
+    Rcpp::traits::input_parameter< int >::type n_threads(n_threadsSEXP);
+    Rcpp::traits::input_parameter< double >::type delta(deltaSEXP);
+    rcpp_result_gen = Rcpp::wrap(estimate_all(X, y, masterZ, MAP, n, k, t, verbose, gamma, n_params, dykstra_n_max, n_threads, delta));
     return rcpp_result_gen;
 END_RCPP
 }
 // estimate_DEbeta
-Rcpp::List estimate_DEbeta(const Eigen::Map<Eigen::MatrixXd> X, const Eigen::Map<Eigen::VectorXd> y, const Eigen::Map<Eigen::MatrixXd> masterZ, const Eigen::Map<Eigen::MatrixXi> MAP, int n, int k, int t, Eigen::ArrayXXd theta, int max_itr, double convergence_cutoff, bool REML, bool verbose, bool timings, int n_fold, bool custom_theta, int n_threads, int seed);
-RcppExport SEXP _DCENt_estimate_DEbeta(SEXP XSEXP, SEXP ySEXP, SEXP masterZSEXP, SEXP MAPSEXP, SEXP nSEXP, SEXP kSEXP, SEXP tSEXP, SEXP thetaSEXP, SEXP max_itrSEXP, SEXP convergence_cutoffSEXP, SEXP REMLSEXP, SEXP verboseSEXP, SEXP timingsSEXP, SEXP n_foldSEXP, SEXP custom_thetaSEXP, SEXP n_threadsSEXP, SEXP seedSEXP) {
+Rcpp::List estimate_DEbeta(SEXP X, const Eigen::Map<Eigen::VectorXd> y, const Eigen::Map<Eigen::MatrixXd> masterZ, const Eigen::Map<Eigen::MatrixXi> MAP, int n, int k, int t, Eigen::ArrayXXd theta, int max_itr, int n_burn, double convergence_cutoff, double gamma, int n_params, bool REML, bool verbose, bool timings, int n_fold, bool custom_theta, int n_threads, int seed, bool cv_one_se, double delta);
+RcppExport SEXP _DCENt_estimate_DEbeta(SEXP XSEXP, SEXP ySEXP, SEXP masterZSEXP, SEXP MAPSEXP, SEXP nSEXP, SEXP kSEXP, SEXP tSEXP, SEXP thetaSEXP, SEXP max_itrSEXP, SEXP n_burnSEXP, SEXP convergence_cutoffSEXP, SEXP gammaSEXP, SEXP n_paramsSEXP, SEXP REMLSEXP, SEXP verboseSEXP, SEXP timingsSEXP, SEXP n_foldSEXP, SEXP custom_thetaSEXP, SEXP n_threadsSEXP, SEXP seedSEXP, SEXP cv_one_seSEXP, SEXP deltaSEXP) {
 BEGIN_RCPP
     Rcpp::RObject rcpp_result_gen;
     Rcpp::RNGScope rcpp_rngScope_gen;
-    Rcpp::traits::input_parameter< const Eigen::Map<Eigen::MatrixXd> >::type X(XSEXP);
+    Rcpp::traits::input_parameter< SEXP >::type X(XSEXP);
     Rcpp::traits::input_parameter< const Eigen::Map<Eigen::VectorXd> >::type y(ySEXP);
     Rcpp::traits::input_parameter< const Eigen::Map<Eigen::MatrixXd> >::type masterZ(masterZSEXP);
     Rcpp::traits::input_parameter< const Eigen::Map<Eigen::MatrixXi> >::type MAP(MAPSEXP);
@@ -83,7 +68,10 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< int >::type t(tSEXP);
     Rcpp::traits::input_parameter< Eigen::ArrayXXd >::type theta(thetaSEXP);
     Rcpp::traits::input_parameter< int >::type max_itr(max_itrSEXP);
+    Rcpp::traits::input_parameter< int >::type n_burn(n_burnSEXP);
     Rcpp::traits::input_parameter< double >::type convergence_cutoff(convergence_cutoffSEXP);
+    Rcpp::traits::input_parameter< double >::type gamma(gammaSEXP);
+    Rcpp::traits::input_parameter< int >::type n_params(n_paramsSEXP);
     Rcpp::traits::input_parameter< bool >::type REML(REMLSEXP);
     Rcpp::traits::input_parameter< bool >::type verbose(verboseSEXP);
     Rcpp::traits::input_parameter< bool >::type timings(timingsSEXP);
@@ -91,7 +79,9 @@ BEGIN_RCPP
     Rcpp::traits::input_parameter< bool >::type custom_theta(custom_thetaSEXP);
     Rcpp::traits::input_parameter< int >::type n_threads(n_threadsSEXP);
     Rcpp::traits::input_parameter< int >::type seed(seedSEXP);
-    rcpp_result_gen = Rcpp::wrap(estimate_DEbeta(X, y, masterZ, MAP, n, k, t, theta, max_itr, convergence_cutoff, REML, verbose, timings, n_fold, custom_theta, n_threads, seed));
+    Rcpp::traits::input_parameter< bool >::type cv_one_se(cv_one_seSEXP);
+    Rcpp::traits::input_parameter< double >::type delta(deltaSEXP);
+    rcpp_result_gen = Rcpp::wrap(estimate_DEbeta(X, y, masterZ, MAP, n, k, t, theta, max_itr, n_burn, convergence_cutoff, gamma, n_params, REML, verbose, timings, n_fold, custom_theta, n_threads, seed, cv_one_se, delta));
     return rcpp_result_gen;
 END_RCPP
 }
@@ -135,10 +125,9 @@ END_RCPP
 }
 
 static const R_CallMethodDef CallEntries[] = {
-    {"_DCENt_estimate_D", (DL_FUNC) &_DCENt_estimate_D, 7},
-    {"_DCENt_estimate_E", (DL_FUNC) &_DCENt_estimate_E, 6},
-    {"_DCENt_estimate_all", (DL_FUNC) &_DCENt_estimate_all, 14},
-    {"_DCENt_estimate_DEbeta", (DL_FUNC) &_DCENt_estimate_DEbeta, 17},
+    {"_DCENt_calc_threshold_scale_cpp", (DL_FUNC) &_DCENt_calc_threshold_scale_cpp, 9},
+    {"_DCENt_estimate_all", (DL_FUNC) &_DCENt_estimate_all, 13},
+    {"_DCENt_estimate_DEbeta", (DL_FUNC) &_DCENt_estimate_DEbeta, 22},
     {"_DCENt_covCalc", (DL_FUNC) &_DCENt_covCalc, 2},
     {"_DCENt_Z_assemble", (DL_FUNC) &_DCENt_Z_assemble, 6},
     {"_DCENt_check_openmp", (DL_FUNC) &_DCENt_check_openmp, 0},
