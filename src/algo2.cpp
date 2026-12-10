@@ -1574,35 +1574,7 @@ Rcpp::List estimate_DEbeta(SEXP X,
         all_rel.push_back(err / prev_likelihood);
         n_itr++;
 
-    // Psi: the adaptive-thresholding penalty used by calc_likelihood /
-    // EnsureLikelihoodIncrease. Derived from theta (frozen at whatever the
-    // burn-in loop's final pass selected) with a zeroed diagonal, per
-    // AdaptThresh's Psi_kk = 0. estimate_D's Apply mode leaves theta
-    // untouched, so Psi is fixed for the whole convergence loop below.
-    Eigen::MatrixXd Psi = theta.matrix();
-    Psi.diagonal().setZero();
-
-    double likelihood = -std::numeric_limits<double>::infinity();
-    double prev_likelihood;
-    int n_itr = 0;
-    std::vector<double> all_err;
-    all_err.reserve(max_itr);
-
-    // Convergence loop. Two refresh strategies share this structure (see
-    // max_theta_refreshes's roxygen doc above for the theory): a fixed-cadence
-    // refresh (theta_refresh_period, legacy/experimental) is checked pass by
-    // pass inside the inner loop below; phase-based refreshing
-    // (max_theta_refreshes > 0) instead runs the inner loop to ITS OWN
-    // convergence, then does one refresh, then repeats -- outer convergence
-    // is judged by whether theta itself has stabilized (theta_refresh_tol),
-    // not by likelihood, since a refresh changes the objective itself and
-    // makes likelihood non-comparable across it either way.
-    int outer_refreshes_done = 0;
-    for (;;)
-    {
-        // ---- Inner loop: run under the CURRENT (fixed) theta/Psi until it
-        // converges on its own, or a fixed-cadence refresh pass fires. ----
-        for (;;)
+        if(verbose)
         {
             std::ostringstream extra;
             extra << "  gain=" << err / prev_likelihood << "  alpha=" << alpha;
