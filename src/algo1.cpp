@@ -1,16 +1,8 @@
 #define STRICT_R_HEADERS
 #define EIGEN_PERMANENTLY_DISABLE_STUPID_WARNINGS
 #include "utils.h"
+#include <numeric>
 
-
-void Z_assemble_IP_loc_A1(const Eigen::Ref<const Eigen::MatrixXd>& masterZt,
-                       const Eigen::Ref<const Eigen::VectorXi>& map_idxs,
-                       Eigen::Ref<Eigen::MatrixXd> Zt_out)
-{
-    int col = 0;
-    for (Eigen::Index s = 0; s < map_idxs.size(); ++s)
-        if (map_idxs(s)) Zt_out.col(col++) = masterZt.col(s);
-}
 
 void Et_assemble_IP_loc_A1(const Eigen::Ref<const Eigen::VectorXd>& E,  // length k
                         const Eigen::Ref<const Eigen::VectorXi>& map_idxs,
@@ -24,14 +16,7 @@ void Et_assemble_IP_loc_A1(const Eigen::Ref<const Eigen::VectorXd>& E,  // lengt
 
 // Diagnostic only (verbose mode): reports ||M||_F, the smallest/largest
 // eigenvalue of M's symmetrized part, and how far M actually is from
-// symmetric to begin with. Used at every major checkpoint of estimate_all
-// below to triage a bad final Sigma into (a) a data-generation issue (bad
-// values already visible in D0/omega, before any algorithm-specific code
-// runs), (b) an implementation bug (e.g. asymmetry beyond floating-point
-// noise, or G/Delta silently violating the invariants their comments
-// claim -- see the Delta-deviation check below), or (c) the algorithm
-// itself struggling (e.g. min_eig collapsing only after thresholding/
-// Dykstra, with everything upstream looking sane).
+// symmetric to begin with. 
 static void report_matrix(const char * label, const Eigen::MatrixXd & M)
 {
     double asym = (M - M.transpose()).norm();
@@ -44,265 +29,278 @@ static void report_matrix(const char * label, const Eigen::MatrixXd & M)
                 << "  asymmetry=" << asym << "\n";
 }
 
-// Calculate preliminaries (man/algos.tex, "New DCENt 1", "Calculate
-// preliminaries"): the single, global H and L used throughout the rest
-// of the algorithm. Both are pure functions of the (complete,
-// all-timepoints) master design Zt/k/t, not of which subjects are
-// included -- computed once here (by estimate_all) and threaded through
-// as inputs to estimate_omega_core/whiten_D_Z/block_threshold_D, instead
-// of each of those recomputing it (block_threshold_D in particular would
-// otherwise recompute an identical H/L on every CV fold, for no reason).
-//   H = Z(Z^TZ)^{-1}Z^T   (shared T x T per-node hat matrix; see
-//       estimate_omega_core's comment for why the T x T per-node block
-//       equals the paper's global KT x KT H)
-//   L = chol(Z^TZ)        (q x q, the FULL Gram matrix across all K
-//       nodes -- Z here is the whole master design, not one node's
-//       block. Eigen's *lower*-triangular convention; see whiten_D_Z's
-//       comment for the resulting sandwich-order swap.)
-void calc_H_L(const Eigen::MatrixXd & Zt, int t, Eigen::MatrixXd & H, Eigen::MatrixXd & L)
-{
-	// H: shared T x T per-node hat matrix, built from any single node's
-	// [1,t] design block (every node uses the identical design).
-	Eigen::MatrixXd Z0 = Zt.block(0, 0, 2, t).transpose();
-	Eigen::MatrixXd Gram0 = Z0.transpose() * Z0;
-	H = Z0 * Gram0.ldlt().solve(Z0.transpose());
-
-	// L: chol of the FULL q x q Gram matrix Z^T Z = Zt * Zt^T (Z = the
-	// complete master design across all K nodes, Zt = Z^T) -- not just
-	// one node's 2x2 block. Needed by whiten_D_Z/block_threshold_D,
-	// which operate in the full q-dimensional space.
-	Eigen::MatrixXd Gram = Zt * Zt.transpose();
-	L = Gram.llt().matrixL();
-}
-
-// Closed-form estimate of Omega (man/algos.tex, "New DCENt 1", "Closed
-// form estimate of Omega"). Returns lowercase omega, length k (one
-// variance per node) -- the same role/shape as Lambda_E/E in
-// algo2v2.cpp. Capital Omega in the paper is the length-k*t broadcast
-// diagonal (used later as V0 = Z*D*Z' + Omega); callers broadcast omega
-// to that on demand rather than this function pre-expanding it. Also
-// returns D0 (kt x kt), needed downstream by whiten_D_Z so it isn't
-// recomputed.
+// Calculate preliminaries (man/algos.tex, "DCENt 1", "Calculate
+// preliminaries"): standardize the time columns of the master design in
+// place, so that every node's 2 x T block is [1; (t - tbar)/s] with
+// s = sqrt((1/T) sum_t (t - tbar)^2) (the population SD of the timepoints).
+// After this, Z^T Z = T * I_q exactly for the complete (all-timepoints)
+// design, which is what lets the D-space transform below be a plain 1/T^2
+// rescaling.
 //
-// Math:
-//   D0_jl = (1/(|N_jl| - p/KT)) sum_i r_ij*r_il, pairwise-complete over
-//           subjects observed at both slots j and l (uncentered -- r0 is
-//           already ~0-mean from the initial beta fit, so no demeaning
-//           term; the p/KT correction accounts for the p fixed-effect
-//           parameters spent estimating beta, spread proportionally
-//           across the KT slot pairs).
-//   H (input, from calc_H_L) is the shared T x T hat matrix of the
-//     per-node time design [1,t] (every node uses the identical design;
-//     equals the diagonal block of the paper's global H = Z(Z^TZ)^{-1}Z^T
-//     since the global Z is block-diagonal per node).
-//   omega_k = (1/(T-2)) * sum_l (D0^(kk) - H D0^(kk) H)_ll   over node k's
-//     diagonal T x T block D0^(kk) of D0. T-2 = T - tr(H) since H has
-//     rank 2 (intercept + slope); this is what makes the divisor a fixed
-//     constant rather than something that varies with missingness.
-//   omega = max(omega, epsilon), applied per node.
-void estimate_omega_core(const Eigen::VectorXd & r0, const Eigen::MatrixXd & Zt,
-						 const std::vector<int> & off, const std::vector<int> & m,
-						 const std::vector<Eigen::VectorXi> & map_idxs_kt,
-						 const std::vector<char> & include,
-						 const Eigen::MatrixXd & H,
-						 Eigen::VectorXd & omega,
-						 Eigen::MatrixXd & D0,
-						 int n, int k, int t, int p,
-						 double epsilon=1e-4)
+// Consequence for callers: anything estimated in random-effect space is on
+// this standardized time scale. Returns s, and tbar through tbar_out, so
+// callers can convert back (see unstandardize_D). Every node uses the
+// identical timepoints, so s and tbar are the same for all nodes (node 0's
+// are returned).
+double standardize_time(Eigen::MatrixXd & Zt, int k, int t, double * tbar_out = nullptr)
 {
-	if (t <= 2) {
-		Rcpp::stop("estimate_omega requires t > 2 timepoints per node (the closed-form estimator divides by T-2).");
-	}
-	const int kt = k*t;
-
-	Eigen::MatrixXd SumRR  = Eigen::MatrixXd::Zero(kt, kt);
-	Eigen::MatrixXd Ncount = Eigen::MatrixXd::Zero(kt, kt);
-
-	for (int i = 0; i < n; ++i)
-	{
-		if (!include[i]) continue;
-		int mi = m[i];
-		if (mi == 0) continue;
-
-		const Eigen::VectorXi & mask = map_idxs_kt[i];
-		std::vector<int> active;
-		active.reserve(mi);
-		for (int s = 0; s < mask.size(); ++s) if (mask(s)) active.push_back(s);
-
-		auto ri = r0.segment(off[i], mi);
-
-		for (int a = 0; a < mi; ++a)
-		{
-			int c1 = active[a];
-			double x1 = ri(a);
-			for (int b = 0; b <= a; ++b)
-			{
-				int c2 = active[b];
-				double x2 = ri(b);
-				SumRR(c1, c2)  += x1 * x2;
-				Ncount(c1, c2) += 1.0;
-			}
-		}
-	}
-
-	D0 = Eigen::MatrixXd::Zero(kt, kt);
-	const double p_correction = double(p) / double(kt);
-	for (int c1 = 0; c1 < kt; ++c1)
-	{
-		for (int c2 = 0; c2 <= c1; ++c2)
-		{
-			if (Ncount(c1, c2) > 0.0)
-			{
-				double denom = Ncount(c1, c2) - p_correction;
-				if (denom > 0.0)
-				{
-					double val = SumRR(c1, c2) / denom;
-					D0(c1, c2) = val;
-					D0(c2, c1) = val;
-				}
-			}
-		}
-	}
-
-	omega = Eigen::VectorXd(k);
+	double s_out = 0.0;
 	for (int j = 0; j < k; ++j)
 	{
-		Eigen::MatrixXd block = D0.block(j*t, j*t, t, t);
-		Eigen::MatrixXd HDH = H * block * H;
-		omega(j) = (block - HDH).diagonal().sum() / double(t - 2);
+		auto times = Zt.block(2*j + 1, j*t, 1, t);
+		double tbar = times.mean();
+		double s = std::sqrt((times.array() - tbar).square().sum() / double(t));
+		if (s <= 0.0) Rcpp::stop("standardize_time: timepoints have zero variance.");
+		times = ((times.array() - tbar) / s).matrix();
+		if (j == 0) { s_out = s; if (tbar_out) *tbar_out = tbar; }
 	}
-
-	omega = omega.array().max(epsilon).matrix();
+	return s_out;
 }
 
-// Thin wrapper over estimate_omega_core with all subjects included --
-// off/m are the same per-subject offset/count arrays estimate_DEbeta
-// precomputes once in algo2v2.cpp (m[i] = map_idxs_kt[i].sum(); off[i] =
-// running sum of m[0..i-1]).
-void estimate_omega(const Eigen::VectorXd & r0, const Eigen::MatrixXd & Zt,
+// Converts a random-effect covariance from the standardized time scale back
+// to the master design's own. Node j's standardized design row is
+// [1, (t - tbar)/s] = [1, t] M^{-1} with M = [1 tbar; 0 s], so b_std = M b
+// and D = A D_std A^T with A = blockdiag(M^{-1}), M^{-1} = [1 -tbar/s; 0 1/s].
+// Z D Z^T is unchanged. With tbar = 0 (time already centered, as
+// build_map_and_masterZ does) this only rescales slope entries, so the
+// support is unchanged; with tbar != 0 a node's intercept entries pick up its
+// slope entries, so zeros in D_std can become nonzero.
+Eigen::MatrixXd unstandardize_D(const Eigen::MatrixXd & D_std, double s, double tbar, int k)
+{
+	Eigen::MatrixXd A = Eigen::MatrixXd::Zero(2*k, 2*k);
+	for (int j = 0; j < k; ++j)
+	{
+		A(2*j, 2*j) = 1.0;
+		A(2*j, 2*j+1) = -tbar / s;
+		A(2*j+1, 2*j+1) = 1.0 / s;
+	}
+	return A * D_std * A.transpose();
+}
+
+// calc_H, pairwise_sums and omega_from_sums live in utils.cpp: algo2.cpp
+// reuses them for its method-of-moments start (a2_initial_estimates).
+
+// Full-data omega/D0: pairwise_sums over every subject, then
+// omega_from_sums. SumRR/Ncount are handed back so adapt_threshold_D can
+// reuse them for its CV folds instead of accumulating them again.
+//
+// divides V_jl by |N_jl| alone,
+// so omega_from_sums is called with p = 0 (no p/KT correction; algo2.cpp
+// keeps it).
+void estimate_omega(const Eigen::VectorXd & r0,
 					const std::vector<int> & off, const std::vector<int> & m,
 					const std::vector<Eigen::VectorXi> & map_idxs_kt,
 					const Eigen::MatrixXd & H,
 					Eigen::VectorXd & omega,
 					Eigen::MatrixXd & D0,
-					int n, int k, int t, int p,
+					Eigen::MatrixXd & SumRR,
+					Eigen::MatrixXd & Ncount,
+					int n, int k, int t,
 					double epsilon=1e-4)
 {
 	std::vector<char> include(n, 1);
-	estimate_omega_core(r0,Zt,off,m,map_idxs_kt,include,H,omega,D0,n,k,t,p,epsilon);
+	pairwise_sums(r0,off,m,map_idxs_kt,include,SumRR,Ncount,n,k*t);
+	omega_from_sums(SumRR,Ncount,H,omega,D0,k,t,0,epsilon);
 }
 
-// Transform D and Z into whitened space (man/algos.tex, "New DCENt 1",
-// "Transform D and Z into whitened space", current revision -- no more
-// per-subject loop; this is now a single closed-form transform of the
-// already-computed D0/omega using the global L (from "Calculate
-// preliminaries") and the global (complete, all-timepoints) master Z.
-//
-// Convention note: the paper writes L <- chol(Z^T Z) and the sandwich as
-// L^{-T}(.)L^{-1}, which is correct if L is the *upper*-triangular
-// factor (Z^TZ = L^T L, R's chol() convention). This codebase's L is
-// built via Eigen's .matrixL() (*lower*-triangular, Z^TZ = L L^T, the
-// convention used everywhere else here, e.g. the old ZtZ() helper) --
-// with a lower L the equivalent sandwich is L^{-1}(.)L^{-T} (order
-// swapped from the literal pseudocode). Verified numerically: only this
-// order reproduces the paper's claimed Delta = diag(omega_1,omega_1,
-// ...,omega_K,omega_K) (see test/whiten_D_Z.cpp's shortcut check); the
-// literal L^{-T}(.)L^{-1} order does not, for a lower-triangular L.
+// Transform V0 into D-space: a single closed-form transform of the already-computed
+// D0/omega using the global (complete, all-timepoints, time-standardized)
+// master Z. 
 //
 //   Omega_full = broadcast(omega) to length k*t (node j's value repeated
 //                across its t slots)
-//   M     = D0 - diag(Omega_full)                    (kt x kt)
-//   G     = L^{-1} Z^T M Z L^{-T}                     (q x q; "estimates C = LDL^T")
-//   Delta = L^{-1} Z^T diag(Omega_full) Z L^{-T}      (q x q; algebraically
-//     = diag(omega_1,omega_1,...,omega_K,omega_K) since Z, Z^TZ, and L are
-//     all block-diagonal per node -- computed via the literal sandwich
-//     here rather than that shortcut, to stay faithful to the pseudocode)
-void whiten_D_Z(const Eigen::MatrixXd & Zt,
-				const Eigen::MatrixXd & L,
-				const Eigen::VectorXd & omega,
-				const Eigen::MatrixXd & D0,
-				Eigen::MatrixXd & G,
-				Eigen::MatrixXd & Delta,
-				int k, int t)
+//   D0~_jl = |N_jl|/(|N_jl|-1) * D0_jl        (0 where |N_jl| <= 1), i.e.
+//            sum_i r_ij r_il / (|N_jl| - 1)
+//   M     = D0~ - diag(Omega_full)            (kt x kt)
+//   G     = (1/T^2) Z^T M Z                    (q x q; estimates D)
+//   Delta = (1/T^2) Z^T diag(Omega_full) Z     (q x q; algebraically
+//     = (1/T) diag(omega_1,omega_1,...,omega_K,omega_K) -- computed via the
+//     literal sandwich here rather than that shortcut, to stay faithful to
+//     the pseudocode)
+//
+// Both sandwiches are evaluated node block by node block rather than as
+// dense q x kt products: Zt is block-diagonal per node (row pair 2j,2j+1 is
+// nonzero only on node j's t columns), so Zt*D0*Zt^T only ever needs node
+// j's 2 x t block Z_j against t-wide strips of D0 -- O(k^2 t^2) instead of
+// O(k^3 t^2), with no kt x kt temporaries -- and Delta is block-diagonal,
+// Delta_jj = omega_j * Z_j Z_j^T / T^2. G is formed as
+// (1/T^2) Z^T D0~ Z - Delta, the same thing as the M sandwich above.
+// Ncount is pairwise_sums's count matrix (lower triangle only) for the same
+// subjects as D0.
+void calc_G_Delta(const Eigen::MatrixXd & Zt,
+				  const Eigen::VectorXd & omega,
+				  const Eigen::MatrixXd & D0,
+				  const Eigen::MatrixXd & Ncount,
+				  Eigen::MatrixXd & G,
+				  Eigen::MatrixXd & Delta,
+				  int k, int t)
 {
-	Eigen::VectorXd Omega_full(k*t);
+	const int q = 2*k;
+	const int kt = k*t;
+	const double T2 = double(t) * double(t);
+
+	// D0~ = |N|/(|N|-1) * D0, elementwise
+	Eigen::MatrixXd D0s = Eigen::MatrixXd::Zero(kt, kt);
+	for (int c1 = 0; c1 < kt; ++c1)
+		for (int c2 = 0; c2 <= c1; ++c2)
+		{
+			double nc = Ncount(c1, c2);
+			if (nc > 1.0) D0s(c1, c2) = D0s(c2, c1) = D0(c1, c2) * nc / (nc - 1.0);
+		}
+
+	// W = Zt * D0~ (q x kt), two rows per node
+	Eigen::MatrixXd W(q, kt);
 	for (int j = 0; j < k; ++j)
-		for (int l = 0; l < t; ++l)
-			Omega_full(j*t + l) = omega(j);
+		W.middleRows(2*j, 2).noalias() = Zt.block(2*j, j*t, 2, t) * D0s.middleRows(j*t, t);
 
-	Eigen::MatrixXd LZ = L.triangularView<Eigen::Lower>().solve(Zt);  // L^{-1} Z^T, q x kt
+	// G = W * Zt^T (q x q), two columns per node
+	G.resize(q, q);
+	for (int l = 0; l < k; ++l)
+		G.middleCols(2*l, 2).noalias() = W.middleCols(l*t, t) * Zt.block(2*l, l*t, 2, t).transpose();
+	G /= T2;
 
-	G     = LZ * (D0 - Eigen::MatrixXd(Omega_full.asDiagonal())) * LZ.transpose();
-	Delta = LZ * Omega_full.asDiagonal() * LZ.transpose();
-}
-
-// BlockThreshold (man/algos.tex, "BlockThreshold"). Block-soft-thresholds
-// G's off-diagonal 2x2 (node,node) blocks; diagonal blocks pass through
-// unpenalized (C_jj = G_jj).
-//
-//   Gamma  = Delta + G   (computed by the caller, passed in)
-//   Psi_jl = delta * sqrt(tr(Gamma_jj) * tr(Gamma_ll) * log(k) / n)
-//   C_jl   = max(1 - Psi_jl/||G_jl||_F, 0) * G_jl,  j != l
-//   C_jj   = G_jj
-//
-// n here is always the FULL subject count, even when this is called on
-// a train-fold G during cross-validation (see block_threshold_D) --
-// Gamma and n together only set Psi's scale and are fixed at their
-// full-data values throughout CV; only delta is swept.
-void block_threshold(const Eigen::MatrixXd & G,
-					 const Eigen::MatrixXd & Gamma,
-					 double delta,
-					 int k, int n,
-					 Eigen::MatrixXd & C)
-{
-	C = G;
+	Delta = Eigen::MatrixXd::Zero(q, q);
 	for (int j = 0; j < k; ++j)
 	{
-		for (int l = 0; l < j; ++l)
-		{
-			double psi_jl = delta * std::sqrt(Gamma.block(2*j,2*j,2,2).trace() *
-			                                   Gamma.block(2*l,2*l,2,2).trace() *
-			                                   std::log((double)k) / double(n));
-			Eigen::MatrixXd Gjl = G.block(2*j,2*l,2,2);
-			double gnorm = Gjl.norm();
-			double shrink = (gnorm > 0.0) ? std::max(1.0 - psi_jl/gnorm, 0.0) : 0.0;
-			C.block(2*j,2*l,2,2) = shrink * Gjl;
-			C.block(2*l,2*j,2,2) = shrink * Gjl.transpose();
-		}
+		auto Zj = Zt.block(2*j, j*t, 2, t);
+		Delta.block(2*j, 2*j, 2, 2) = omega(j) * (Zj * Zj.transpose()) / T2;
 	}
+
+	G -= Delta;
 }
 
-// IndividualThreshold: entrywise sibling of BlockThreshold (see
-// block_threshold's comment) -- not from man/algos.tex (which only spells
-// out block-level thresholding for "New DCENt 1"), but the direct entrywise
-// analog of the same formula: classic Cai-Liu adaptive thresholding applied
-// to each scalar entry of G independently, instead of shrinking a whole
-// 2x2 node-pair block by one shared factor. Only the literal diagonal
-// (r==c, the variance terms) passes through unpenalized -- unlike
-// BlockThreshold, a node's own intercept/slope covariance (the off-diagonal
-// entry of its 2x2 diagonal block) is thresholded like any other entry,
-// since "individual-level" means every off-diagonal scalar is its own
-// decision, not just cross-node ones.
+// Threshold scale (man/algos.tex, "Subroutine C: ThresholdScale"): the
+// spread across subjects of each subject's contribution xi_i to G. Called
+// Omega in the tex; unrelated to omega, the residual variance above (e in
+// the tex, "Subroutine A: CalculateVEG").
 //
-//   Gamma  = Delta + G   (computed by the caller, passed in; q x q, q=2k)
-//   Psi_rc = delta * sqrt(Gamma_rr * Gamma_cc * log(q) / n)   for r != c
-//   C_rc   = sign(G_rc) * max(|G_rc| - Psi_rc, 0)             for r != c
+//   N_st     = # subjects with visits at both s and t   (T x T)
+//   W_st     = 1/(N_st - 2/T)
+//   r_i^F    = subject i's residuals, length kt, 0 at missed visits
+//   xi_i,jl  = (1/T^2) C^T (r_ij^F r_il^F^T o W_i) C    (2x2 block of the q x q xi_i)
+//   Omega_rc = sum_i (xi_i,rc - xibar_rc)^2
+//
+// Only the subjects flagged in `include` enter the sums, and Ncount must be
+// those same subjects' pairwise counts. W carries a 1/N_st, so each xi_i is
+// about (1/N) times subject i's own contribution and Omega is on the scale
+// of G's squared standard error for that set of subjects -- which is why
+// adapt_threshold_D recomputes it on each CV train fold.
+//
+// Missingness is per visit (estimate_all checks this), so every node pair's
+// T x T block of Ncount holds the same counts and node 0's block is N.
+// W_i = 1{s,t in O_i} W, but r_i^F is already 0 at missed visits, so the
+// indicator is implied and one W serves every subject. Writing
+// P_i = [diag(r_i1^F) C_1, ..., diag(r_iK^F) C_K] (T x q), with C_j node j's
+// standardized T x 2 design, gives xi_i = P_i^T W P_i / T^2 -- no kt x kt
+// matrix per subject.
+//
+// Two passes over the subjects (mean, then squared deviations) rather than
+// sum(xi^2) - n*xibar^2, to avoid cancellation. Each pass keeps per-thread
+// sums added in thread order, as in recalc_beta, so the result is
+// reproducible for a given thread count.
+//
+// off[i] is the index in r0 where subject i's residuals begin.
+Eigen::MatrixXd calc_threshold_scale(const Eigen::VectorXd & r0, const Eigen::MatrixXd & Zt,
+                                     const Eigen::MatrixXd & Ncount,
+                                     const std::vector<int> & off,
+                                     const std::vector<Eigen::VectorXi> & map_idxs_kt,
+                                     const std::vector<char> & include,
+                                     int n, int k, int t)
+{
+	const int q = 2*k;
+	const double T2 = double(t) * double(t);
+	int n_in = 0;
+	for (int i = 0; i < n; ++i) if (include[i]) ++n_in;
+
+	// Ncount fills only its lower triangle
+	Eigen::MatrixXd W = Eigen::MatrixXd::Zero(t, t);
+	for (int s = 0; s < t; ++s)
+		for (int u = 0; u <= s; ++u)
+		{
+			double denom = Ncount(s, u) - 2.0 / double(t);
+			if (Ncount(s, u) > 0.0 && denom > 0.0) W(s, u) = W(u, s) = 1.0 / denom;
+		}
+
+	auto calc_xi = [&](int i, Eigen::MatrixXd & P, Eigen::MatrixXd & xi) {
+		P.setZero(t, q);
+		const Eigen::VectorXi & mask = map_idxs_kt[i];
+		int a = 0;
+		for (int s = 0; s < k*t; ++s)
+		{
+			if (!mask(s)) continue;
+			const int j = s / t;
+			P.block(s % t, 2*j, 1, 2) = r0(off[i] + a) * Zt.block(2*j, s, 2, 1).transpose();
+			++a;
+		}
+		xi.noalias() = P.transpose() * (W * P);
+		xi /= T2;
+	};
+
+	const int n_thr = omp_threads();
+	std::vector<Eigen::MatrixXd> acc(n_thr, Eigen::MatrixXd::Zero(q, q));
+
+	#pragma omp parallel
+	{
+		Eigen::MatrixXd P, xi;
+		Eigen::MatrixXd & S = acc[omp_thread()];
+		#pragma omp for schedule(static)
+		for (int i = 0; i < n; ++i) { if (!include[i]) continue; calc_xi(i, P, xi); S += xi; }
+	}
+	Eigen::MatrixXd xibar = Eigen::MatrixXd::Zero(q, q);
+	for (int th = 0; th < n_thr; ++th) { xibar += acc[th]; acc[th].setZero(); }
+	if (n_in > 0) xibar /= double(n_in);
+
+	#pragma omp parallel
+	{
+		Eigen::MatrixXd P, xi;
+		Eigen::MatrixXd & S = acc[omp_thread()];
+		#pragma omp for schedule(static)
+		for (int i = 0; i < n; ++i) { if (!include[i]) continue; calc_xi(i, P, xi); S += (xi - xibar).cwiseAbs2(); }
+	}
+	Eigen::MatrixXd Omega = Eigen::MatrixXd::Zero(q, q);
+	for (int th = 0; th < n_thr; ++th) Omega += acc[th];
+	return Omega;
+}
+
+// R entry point for calc_threshold_scale (called by the R function of the same
+// name in R/estimate.R). Rcpp cannot convert an R vector to std::vector<char>,
+// so include comes in as ints and is converted here.
+// [[Rcpp::export]]
+Eigen::MatrixXd calc_threshold_scale_cpp(const Eigen::VectorXd & r0, const Eigen::MatrixXd & Zt,
+                                         const Eigen::MatrixXd & Ncount,
+                                         const std::vector<int> & off,
+                                         const std::vector<Eigen::VectorXi> & map_idxs_kt,
+                                         const std::vector<int> & include,
+                                         int n, int k, int t)
+{
+	std::vector<char> inc(include.begin(), include.end());
+	return calc_threshold_scale(r0, Zt, Ncount, off, map_idxs_kt, inc, n, k, t);
+}
+
+// Soft-thresholding:
+// entrywise soft-thresholding of G. Only the literal diagonal (the variance
+// terms, Psi_jj = 0) passes through
+//
+//   Omega  = calc_threshold_scale (q x q, passed in)
+//   Psi_rc = delta * sqrt(Omega_rc)                  for r != c
+//   C_rc   = sign(G_rc) * max(|G_rc| - Psi_rc, 0)    for r != c
 //   C_rr   = G_rr
-void individual_threshold(const Eigen::MatrixXd & G,
-                          const Eigen::MatrixXd & Gamma,
-                          double delta,
-                          int k, int n,
-                          Eigen::MatrixXd & C)
+//
+// During cross-validation G and Omega are both the train fold's (see
+// adapt_threshold_D).
+void adapt_threshold(const Eigen::MatrixXd & G,
+                     const Eigen::MatrixXd & Omega,
+                     double delta,
+                     Eigen::MatrixXd & C)
 {
 	C = G;
-	int q = 2*k;
+	const int q = G.rows();
 	for (int r = 0; r < q; ++r)
 	{
 		for (int c = 0; c < q; ++c)
 		{
 			if (r == c) continue;   // literal diagonal only: pass through
-			double psi_rc = delta * std::sqrt(Gamma(r,r) * Gamma(c,c) *
-			                                   std::log((double)q) / double(n));
+			double psi_rc = delta * std::sqrt(Omega(r,c));
 			double g = G(r,c);
 			double shrink = std::max(std::abs(g) - psi_rc, 0.0);
 			C(r,c) = (g >= 0.0 ? 1.0 : -1.0) * shrink;
@@ -310,80 +308,87 @@ void individual_threshold(const Eigen::MatrixXd & G,
 	}
 }
 
-// Cross-validated delta for BlockThreshold/IndividualThreshold (man/algos.tex,
-// "New DCENt 1", call site: C_hat <- BlockThreshold(G,K,N,Delta), "delta
-// chosen through cross-validation"). Mirrors a2_threshold_D's CV structure
-// exactly: Delta (hence Psi's scale) and n stay FIXED at their full-data
-// values throughout CV -- only delta is swept. Per fold, only G is
-// recomputed (via estimate_omega_core + whiten_D_Z, restricted to that
-// fold's train/test subjects, ala e_step); D0/omega feed only G, never
-// Delta.
+// Threshold D with cross-validated delta
+// Mirrors a2_threshold_D's CV structure: per fold, G is
+// recomputed on the train and test subjects (via omega_from_sums +
+// calc_G_Delta) and Omega (Psi's scale) on the train subjects, so each
+// candidate is a function of the train fold alone and delta is calibrated
+// against a scale matching the train fold's size, as in Cai & Liu (2011).
+// The full-data Omega is used only for the grid bounds and the final fit.
 //
-// use_individual_threshold selects which of the two thresholding functions
-// is cross-validated: block_threshold (whole 2x2 node-pair blocks shrink
-// together) when false, or individual_threshold (each scalar entry shrinks
-// on its own) when true. Everything else -- the delta grid, the CV folds,
-// Gamma -- is identical between the two; only the swapped-in function
-// differs.
-void block_threshold_D(const Eigen::VectorXd & r0, const Eigen::MatrixXd & Zt,
-                       const Eigen::MatrixXd & H, const Eigen::MatrixXd & L,
+// SumRR_full/Ncount_full are the full-data pairwise sums estimate_omega
+// already accumulated. Per fold only the TEST subjects' sums are accumulated
+// (one pass over all subjects in total, across the folds); the train sums
+// are the full-data sums minus those. That is the same quantity as summing
+// the train subjects directly, up to floating-point rounding.
+//
+// delta_fixed >= 0 skips the CV and thresholds at delta_fixed on the Cai &
+// Liu scale, i.e. Psi_rc = delta_fixed * sqrt(log q) * sqrt(Omega_rc).
+// Omega is already G's squared standard error (it carries the 1/N), so only
+// the sqrt(log q) is added here; the CV's own grid absorbs it. delta_used,
+// if given, receives the delta actually applied, on Psi's (internal) scale.
+void adapt_threshold_D(const Eigen::VectorXd & r0, const Eigen::MatrixXd & Zt,
+                       const Eigen::MatrixXd & H,
                        const std::vector<int> & off, const std::vector<int> & m,
                        const std::vector<Eigen::VectorXi> & map_idxs_kt,
-                       const Eigen::MatrixXd & G,      // full-data G, from whiten_D_Z
-                       const Eigen::MatrixXd & Delta,  // full-data Delta, from whiten_D_Z (fixed throughout CV)
+                       const Eigen::MatrixXd & SumRR_full,   // full-data pairwise sums, from estimate_omega
+                       const Eigen::MatrixXd & Ncount_full,  // full-data pairwise counts, from estimate_omega
+                       const Eigen::MatrixXd & G,      // full-data G, from calc_G_Delta
                        Eigen::MatrixXd & C,
-                       int n, int k, int t, int p,
-                       bool use_individual_threshold=true,
+                       int n, int k, int t,
+                       int nParam=100,
                        int n_fold=5, int seed=1234, bool timings=false,
-                       bool verbose=false)
+                       bool verbose=false,
+                       double delta_fixed=-1.0, double * delta_used=nullptr)
 {
 	auto rng = std::default_random_engine(seed);
 	const int q = 2*k;
 
-	Eigen::MatrixXd Gamma = Delta + G;
+	// A sum of squares, so never negative: unlike the old Gamma-based scale,
+	// Psi's square root can't go NaN.
+	const std::vector<char> include_all(n, 1);
+	const Eigen::MatrixXd Omega = calc_threshold_scale(r0, Zt, Ncount_full, off, map_idxs_kt, include_all, n, k, t);
+	if (verbose) report_matrix("Omega (threshold scale)", Omega);
 
-	// Grid bounds for delta: 0 up to the value that fully zeroes even the
-	// largest off-diagonal block/entry (Psi >= the corresponding magnitude
-	// of G), mirroring a2_thresholdRange's ratio-of-magnitude-to-scale
-	// approach for algo 2's lambda.
+	if (delta_fixed >= 0.0) {
+		const double delta = delta_fixed * std::sqrt(std::log(double(q)));
+		if (verbose) Rcpp::Rcout << "  adapt_threshold_D: delta given (" << delta_fixed
+		                         << " * sqrt(log q) = " << delta << ") -- skipping CV\n";
+		adapt_threshold(G, Omega, delta, C);
+		if (delta_used) *delta_used = delta;
+		return;
+	}
+
+	// Grid bounds for delta, as in a2_thresholdRange for algo 2: the ratios
+	// |G_rc| / sqrt(Omega_rc) over off-diagonal entries with G_rc != 0.
+	// upper (the largest) zeroes every off-diagonal entry; lower (the
+	// smallest) is the first delta that zeroes any
 	double upper = 0.0;
-	if (use_individual_threshold) {
-		for (int r = 0; r < q; ++r) {
-			for (int c = 0; c < r; ++c) {
-				double scale = std::sqrt(Gamma(r,r) * Gamma(c,c) *
-				                          std::log((double)q) / double(n));
-				if (scale <= 0.0) continue;
-				upper = std::max(upper, std::abs(G(r,c)) / scale);
-			}
-		}
-	} else {
-		for (int j = 0; j < k; ++j) {
-			for (int l = 0; l < j; ++l) {
-				double scale = std::sqrt(Gamma.block(2*j,2*j,2,2).trace() *
-				                          Gamma.block(2*l,2*l,2,2).trace() *
-				                          std::log((double)k) / double(n));
-				if (scale <= 0.0) continue;
-				double gnorm = G.block(2*j,2*l,2,2).norm();
-				upper = std::max(upper, gnorm / scale);
-			}
+	double lower = std::numeric_limits<double>::max();
+	for (int r = 0; r < q; ++r) {
+		for (int c = 0; c < r; ++c) {
+			double scale = std::sqrt(Omega(r,c));
+			if (scale <= 0.0 || G(r,c) == 0.0) continue;
+			double ratio = std::abs(G(r,c)) / scale;
+			upper = std::max(upper, ratio);
+			lower = std::min(lower, ratio);
 		}
 	}
+	if (lower == std::numeric_limits<double>::max()) lower = 0.0;
 	if (upper <= 0.0) {
-		if (verbose) Rcpp::Rcout << "  block_threshold_D: delta upper bound is 0 (K<2, or G already all-zero off-diagonal) -- skipping thresholding, C = G\n";
-		C = G; return;   // K<2, or all off-diagonal entries/blocks already zero
+		if (verbose) Rcpp::Rcout << "  adapt_threshold_D: delta upper bound is 0 (G already all-zero off-diagonal) -- skipping thresholding, C = G\n";
+		C = G; return;
 	}
 
 	int actual_folds = std::min(n_fold, n);
 	if (actual_folds < 2) {
-		if (verbose) Rcpp::Rcout << "  block_threshold_D: only " << n << " subject(s) -- too few for CV, applying delta=1 directly\n";
-		if (use_individual_threshold) individual_threshold(G, Gamma, 1.0, k, n, C);
-		else                           block_threshold(G, Gamma, 1.0, k, n, C);
+		if (verbose) Rcpp::Rcout << "  adapt_threshold_D: only " << n << " subject(s) -- too few for CV, applying delta=1 directly\n";
+		adapt_threshold(G, Omega, 1.0, C);
+		if (delta_used) *delta_used = 1.0;
 		return;
 	}
 
-	int nParam = 100;
 	std::vector<double> params(nParam);
-	double lower = 0.0;
 	double jump = (upper - lower) / double(nParam);
 	double ctr = lower;
 	std::generate(params.begin(), params.end(), [&ctr,&jump]{ return ctr += jump; });
@@ -395,30 +400,42 @@ void block_threshold_D(const Eigen::VectorXd & r0, const Eigen::MatrixXd & Zt,
 
 	Eigen::MatrixXd error = Eigen::MatrixXd::Zero(actual_folds, nParam);
 
+	// This fold's pairwise sums/counts: the test subjects' first, then
+	// overwritten in place with the train subjects' (full - test).
+	Eigen::MatrixXd SumRR_fold, Ncount_fold;
+
 	for (int i = 0; i < actual_folds; ++i)
 	{
 		std::vector<char> include_train(n), include_test(n);
 		for (int s = 0; s < n; ++s) {
-			bool is_test = (part[s] == i);
-			include_train[s] = !is_test;
-			include_test[s]  = is_test;
+			include_test[s]  = (part[s] == i);
+			include_train[s] = !include_test[s];
 		}
 
 		Eigen::VectorXd omega_train, omega_test;
 		Eigen::MatrixXd D0_train, D0_test;
-		estimate_omega_core(r0,Zt,off,m,map_idxs_kt,include_train,H,omega_train,D0_train,n,k,t,p);
-		estimate_omega_core(r0,Zt,off,m,map_idxs_kt,include_test, H,omega_test, D0_test, n,k,t,p);
 
 		Eigen::MatrixXd G_train, Delta_train_unused, G_test, Delta_test_unused;
-		whiten_D_Z(Zt, L, omega_train, D0_train, G_train, Delta_train_unused, k, t);
-		whiten_D_Z(Zt, L, omega_test,  D0_test,  G_test,  Delta_test_unused,  k, t);
+
+		// p = 0: see estimate_omega
+		pairwise_sums(r0,off,m,map_idxs_kt,include_test,SumRR_fold,Ncount_fold,n,k*t);
+		omega_from_sums(SumRR_fold,Ncount_fold,H,omega_test,D0_test,k,t,0);
+		calc_G_Delta(Zt, omega_test, D0_test, Ncount_fold, G_test, Delta_test_unused, k, t);
+
+		SumRR_fold  = SumRR_full  - SumRR_fold;
+		Ncount_fold = Ncount_full - Ncount_fold;
+		omega_from_sums(SumRR_fold,Ncount_fold,H,omega_train,D0_train,k,t,0);
+		calc_G_Delta(Zt, omega_train, D0_train, Ncount_fold, G_train, Delta_train_unused, k, t);
+
+		// Ncount_fold now holds the train subjects' counts
+		const Eigen::MatrixXd Omega_train = calc_threshold_scale(r0, Zt, Ncount_fold, off, map_idxs_kt,
+		                                                         include_train, n, k, t);
 
 		#pragma omp parallel for
 		for (int jp = 0; jp < nParam; ++jp)
 		{
 			Eigen::MatrixXd C_train;
-			if (use_individual_threshold) individual_threshold(G_train, Gamma, params[jp], k, n, C_train);
-			else                           block_threshold(G_train, Gamma, params[jp], k, n, C_train);
+			adapt_threshold(G_train, Omega_train, params[jp], C_train);
 			double sq_err = 0.0;
 			for (int r = 0; r < q; ++r)
 				for (int c = 0; c < q; ++c) {
@@ -431,75 +448,28 @@ void block_threshold_D(const Eigen::VectorXd & r0, const Eigen::MatrixXd & Zt,
 		}
 	}
 
+	// delta minimizing the mean CV error. 
 	Eigen::Index minIndex;
-	double min_cv_error = error.colwise().sum().minCoeff(&minIndex);
-	if (use_individual_threshold) individual_threshold(G, Gamma, params[minIndex], k, n, C);
-	else                           block_threshold(G, Gamma, params[minIndex], k, n, C);
+	double min_cv_error = error.colwise().mean().minCoeff(&minIndex);
+	adapt_threshold(G, Omega, params[minIndex], C);
+	if (delta_used) *delta_used = params[minIndex];
 
 	if (verbose)
 	{
 		// delta at either end of the grid is a red flag: delta~0 means CV
 		// preferred essentially no thresholding at all (support S will be
 		// ~fully dense), delta~upper means it preferred zeroing out nearly
-		// every off-diagonal block/entry (S will be ~diagonal-only) --
-		// either extreme is worth knowing about before looking further
-		// downstream at Dykstra/D.
-		Rcpp::Rcout << "  block_threshold_D (" << (use_individual_threshold ? "individual" : "block")
-		            << "): delta grid=[0, " << upper << "]  chosen delta=" << params[minIndex]
+		// every off-diagonal entry (S will be ~diagonal-only) -- either
+		// extreme is worth knowing about before looking further downstream
+		// at Dykstra/D.
+		Rcpp::Rcout << "  adapt_threshold_D: delta grid=[" << lower << ", " << upper << "]  chosen delta=" << params[minIndex]
 		            << " (index " << minIndex << "/" << nParam << ")"
-		            << "  min CV error (summed over " << actual_folds << " folds)=" << min_cv_error << "\n";
+		            << "  min mean CV error (over " << actual_folds << " folds)=" << min_cv_error << "\n";
 	}
 }
 
-// Support pattern S (man/algos.tex, "New DCENt 1": S <- {(j,l) | C_hat_jl
-// != 0}), derived from block_threshold_D's block-soft-thresholded C.
-// Represented as a k x k 0/1 matrix over NODE pairs (not q x q slot
-// pairs): S(j,l)=1 iff the 2x2 (j,l) sub-block of C is nonzero. The
-// diagonal is always 1 (BlockThreshold never zeroes C_jj). Pairs with
-// entry_support below -- expand_block_support converts this k x k
-// node-pair mask into the q x q entrywise mask project_support/dykstra
-// actually consume.
-Eigen::MatrixXi block_support(const Eigen::MatrixXd & C, int k, double zero_tol=1e-12)
-{
-	Eigen::MatrixXi S = Eigen::MatrixXi::Zero(k, k);
-	for (int j = 0; j < k; ++j)
-	{
-		S(j, j) = 1;
-		for (int l = 0; l < j; ++l)
-		{
-			int in_support = (C.block(2*j, 2*l, 2, 2).norm() > zero_tol) ? 1 : 0;
-			S(j, l) = S(l, j) = in_support;
-		}
-	}
-	return S;
-}
-
-// Broadcast a k x k node-pair support mask (from block_support) out to the
-// q x q entrywise mask project_support/dykstra operate on: every entry of
-// an in-support (j,l) block becomes 1, every entry of an out-of-support
-// block becomes 0 -- so block mode's "all four entries survive together or
-// not at all" behavior is exactly reproduced once expanded.
-Eigen::MatrixXi expand_block_support(const Eigen::MatrixXi & S_block, int k)
-{
-	int q = 2*k;
-	Eigen::MatrixXi S = Eigen::MatrixXi::Zero(q, q);
-	for (int j = 0; j < k; ++j)
-		for (int l = 0; l < k; ++l)
-			if (S_block(j, l))
-				S.block(2*j, 2*l, 2, 2).setOnes();
-	return S;
-}
-
-// Entrywise support pattern, the individual_threshold analog of
-// block_support: S(r,c)=1 iff C_rc is nonzero, EXCEPT the literal diagonal
-// (r==c), which is always 1 (individual_threshold never touches variance
-// terms, matching BlockThreshold's C_jj = G_jj on the diagonal). A node's
-// own intercept/slope covariance (r,c same node, r!=c) is NOT protected --
-// it's thresholded like any other entry, so it can end up zeroed here just
-// like a cross-node entry. Unlike block_support, this can also produce a
-// support pattern where only SOME entries of an off-diagonal node-pair
-// block survive -- the whole point of thresholding entrywise rather than
-// by block.
+// Support pattern S from adapt_threshold_D's soft-thresholded C: S(r,c)=1 iff C_rc is
+// nonzero, EXCEPT the literal diagonal (r==c), which is always 1.
 Eigen::MatrixXi entry_support(const Eigen::MatrixXd & C, int k, double zero_tol=1e-12)
 {
 	int q = 2*k;
@@ -514,120 +484,30 @@ Eigen::MatrixXi entry_support(const Eigen::MatrixXd & C, int k, double zero_tol=
 	return S;
 }
 
-// Project X onto the support subspace: zero every entry (r,c) not in S;
-// leave in-support entries untouched. S is the q x q entrywise mask (see
-// expand_block_support/entry_support above); this no longer needs to know
-// about 2x2 block structure at all.
-static Eigen::MatrixXd project_support(const Eigen::MatrixXd & X, const Eigen::MatrixXi & S)
-{
-	Eigen::MatrixXd out = X;
-	for (int r = 0; r < X.rows(); ++r)
-		for (int c = 0; c < X.cols(); ++c)
-			if (!S(r, c)) out(r, c) = 0.0;
-	return out;
-}
+// project_support / project_psd_floor / dykstra (man/algos.tex, "Dykstra")
+// live in utils.cpp -- shared with algo2.cpp's estimate_DEbeta.
 
-// Project X (assumed symmetric) onto {C : C >= gamma*I} via eigenvalue
-// clipping -- the standard Euclidean projection onto that shifted PSD
-// cone: eigendecompose, floor every eigenvalue at gamma, reconstruct.
-static Eigen::MatrixXd project_psd_floor(const Eigen::MatrixXd & X, double gamma)
-{
-	Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(0.5 * (X + X.transpose()));
-	Eigen::VectorXd evals = es.eigenvalues().cwiseMax(gamma);
-	return es.eigenvectors() * evals.asDiagonal() * es.eigenvectors().transpose();
-}
-
-// Dykstra (man/algos.tex, "Dykstra"): finds
-//   C_hat = argmin_C ||G - C||_F^2  s.t.  C >= gamma*I,  C_kl = 0 for (k,l) not in S
-// via Dykstra's alternating projection algorithm between the support
-// subspace and the gamma-shifted PSD cone. Note the target is G (the
-// full, un-thresholded whitened covariance from whiten_D_Z) -- S merely
-// selects which entries survive; the actual values come from re-fitting
-// G under that hard support constraint, not from block_threshold_D's
-// already-shrunk C, avoiding double shrinkage.
-//
-// S is the q x q entrywise support mask (from block_support +
-// expand_block_support, or from entry_support directly) -- this one code
-// path serves both block-level and individual-level thresholding, since
-// in block mode S just happens to always be constant across each 2x2
-// block.
-bool dykstra(const Eigen::MatrixXd & G, const Eigen::MatrixXi & S,
-					Eigen::MatrixXd & C,
-                        double gamma,
-                        double tau=1e-8, int n_max=1000,
-                        bool verbose=false)
-{
-	C = G;
-	Eigen::MatrixXd P = Eigen::MatrixXd::Zero(G.rows(), G.cols());
-	Eigen::MatrixXd Q = Eigen::MatrixXd::Zero(G.rows(), G.cols());
-
-	int iters_run = n_max;
-	double final_change = std::numeric_limits<double>::quiet_NaN();
-	for (int iter = 0; iter < n_max; ++iter)
-	{
-		Eigen::MatrixXd C_old = C;
-
-		// Project onto the support subspace
-		Eigen::MatrixXd C_S = project_support(C + P, S);
-		P = C + P - C_S;
-
-		// Project onto the PSD cone
-		C = project_psd_floor(C_S + Q, gamma);
-		Q = C_S + Q - C;
-
-		final_change = (C - C_old).norm();
-		if (final_change < tau) { iters_run = iter + 1; break; }
-	}
-	bool converged = iters_run < n_max;
-
-	if (verbose)
-	{
-		// Hitting n_max without dropping below tau (iters_run == n_max) is
-		// itself informative -- it means the reported C below is whatever
-		// Dykstra had reached at the iteration cap, not a converged fixed
-		// point, so downstream error could partly just be non-convergence
-		// here rather than a problem with G/S themselves.
-		Rcpp::Rcout << "  dykstra: ran " << iters_run << "/" << n_max << " iterations"
-		            << "  " << (converged ? "converged" : "DID NOT CONVERGE (hit iteration cap)")
-		            << ", final change=" << final_change << " (tau=" << tau << ")"
-		            << "  ||C_hat - G||_F=" << (C - G).norm() << "\n";
-	}
-	return converged;
-}
-
-// Recover D from the final whitened/support-constrained C (man/algos.tex,
-// "New DCENt 1": D_hat <- L^{-1} C_hat L^{-T}). Convention note: same
-// L-orientation swap as whiten_D_Z -- with Eigen's *lower*-triangular L
-// (Z^TZ = L L^T), the correct inverse transform is D = L^{-T} C L^{-1},
-// not the literal L^{-1} C L^{-T}. Verified numerically (round-tripping
-// a synthetic D through the forward whiten_D_Z transform and back):
-// L^{-T} C L^{-1} recovers D to ~1e-15 relative error; the literal order
-// is off by more than an order of magnitude.
-Eigen::MatrixXd calc_D_from_C(const Eigen::MatrixXd & C, const Eigen::MatrixXd & L)
-{
-	// X = L^{-T} C, via an upper-triangular solve against L^T.
-	Eigen::MatrixXd X = L.transpose().triangularView<Eigen::Upper>().solve(C);
-	// D = X L^{-1} = (L^{-T} X^T)^T; C (hence X^T = C L^{-1}, using C
-	// symmetric) makes this a second upper-triangular solve of the same form.
-	Eigen::MatrixXd D = L.transpose().triangularView<Eigen::Upper>().solve(X.transpose()).transpose();
-	return D;
-}
-
-// Re-calculate Omega (man/algos.tex, "New DCENt 1", "Re-calculate Omega
-// and beta"). Unlike the closed-form estimate (estimate_omega_core),
+// Re-calculate Omega. Unlike the closed-form estimate (omega_from_sums),
 // this uses the actual fitted random-effect covariance Z*D_hat*Z^T
 // (D_hat now known, from Dykstra) rather than the H-projection residual
 // -- so there's no rank-2-projection degrees-of-freedom correction,
 // just a plain average of T diagonal entries per node.
 //   omega_k = (1/T) * sum_{j in node k} (D0 - Z*D_hat*Z^T)_jj
 //   omega = max(omega, epsilon)
+// Only the diagonal of Z*D_hat*Z^T is needed, and for node j's slots that
+// only involves D_hat's own 2x2 (j,j) block, so it is computed directly
+// rather than by forming the kt x kt product.
 Eigen::VectorXd recalc_omega(const Eigen::MatrixXd & D0, const Eigen::MatrixXd & Zt,
                              const Eigen::MatrixXd & D_hat, int k, int t,
 							 bool verbose=false,
                              double epsilon=1e-4)
 {
-	Eigen::MatrixXd ZDZ = Zt.transpose() * D_hat * Zt;   // kt x kt
-	Eigen::VectorXd diagResid = D0.diagonal() - ZDZ.diagonal();
+	Eigen::VectorXd diagResid = D0.diagonal();
+	for (int j = 0; j < k; ++j)
+	{
+		auto Zjt = Zt.block(2*j, j*t, 2, t).transpose();   // t x 2
+		diagResid.segment(j*t, t) -= (Zjt * D_hat.block(2*j, 2*j, 2, 2)).cwiseProduct(Zjt).rowwise().sum();
+	}
 
 	if(verbose)
 	{
@@ -641,138 +521,203 @@ Eigen::VectorXd recalc_omega(const Eigen::MatrixXd & D0, const Eigen::MatrixXd &
 	return omega.array().max(epsilon).matrix();
 }
 
-// Re-calculate beta (man/algos.tex, "New DCENt 1", "Re-calculate Omega
-// and beta"): a direct per-subject GLS refit, V_i = Z_i D_hat Z_i^T +
-// Omega_i (the tex writes Omega_i as "E_i" on this one line, but "New
-// DCENt 1" uses Omega -- not E -- for the residual variance everywhere
-// else, including the line directly above recomputing Omega_hat; read
-// as Omega_i here). Unlike algo2v2.cpp's estimate_beta (which uses the
+// Re-calculate beta: a direct per-subject GLS refit, V_i = Z_i D_hat Z_i^T +
+// Omega_i. Unlike algo2.cpp's estimate_beta (which uses the
 // Woodbury identity via Lambda_D/E for repeated calls inside an EM
 // loop), this builds and Cholesky-inverts V_i directly per subject,
 // since this runs once at the very end of the algorithm rather than
 // inside an iterative loop.
-void recalc_beta(const Eigen::MatrixXd & X, const Eigen::VectorXd & y,
-                 const Eigen::MatrixXd & Zt, const Eigen::MatrixXd & D_hat,
-                 const Eigen::VectorXd & omega,
+//
+// V is the full kt x kt master covariance Z D_hat Z^T + Omega (already
+// needed as the returned Sigma), so V_i is just V restricted to subject i's
+// observed slots -- gathered rather than rebuilt from Z_i. Subjects are
+// grouped by missingness pattern so that each distinct V_i is gathered and
+// factored once and shared by every subject with that pattern.
+//
+// The patterns are split across OpenMP threads. Each thread keeps its own
+// partial sums and the partials are added in thread order, so the result is
+// reproducible for a given thread count (it can differ in the last bits
+// between thread counts).
+void recalc_beta(const FixedDesign & Xd, const Eigen::VectorXd & y,
+                 const Eigen::MatrixXd & V,
                  const std::vector<int> & off, const std::vector<int> & m,
                  const std::vector<Eigen::VectorXi> & map_idxs_kt,
                  Eigen::VectorXd & beta, Eigen::VectorXd & r,
-                 int n, int k, int t, int p)
+                 int n, int p)
 {
-	Eigen::MatrixXd XtVX = Eigen::MatrixXd::Zero(p, p);
-	Eigen::VectorXd XtVy = Eigen::VectorXd::Zero(p);
+	const SubjectPatterns patterns = group_patterns(map_idxs_kt, m);
+	const int n_pat = patterns.size();
+	const int n_thr = omp_threads();
+	std::vector<Eigen::MatrixXd> XtVX_thr(n_thr, Eigen::MatrixXd::Zero(p, p));
+	std::vector<Eigen::VectorXd> XtVy_thr(n_thr, Eigen::VectorXd::Zero(p));
 
-	Eigen::MatrixXd Zti(2*k, k*t);
-	Eigen::VectorXd omega_i(k*t);
-
-	for (int i = 0; i < n; ++i)
+	#pragma omp parallel
 	{
-		int kt = m[i];
-		if (kt == 0) continue;
+		Eigen::MatrixXd Vi, ViInv, Xi_dense, ViInvXi;
+		Eigen::VectorXd ViInvyi;
+		std::vector<int> active;
+		Eigen::MatrixXd & XtVX = XtVX_thr[omp_thread()];
+		Eigen::VectorXd & XtVy = XtVy_thr[omp_thread()];
 
-		auto Zti_view = Zti.leftCols(kt);
-		auto omega_i_view = omega_i.head(kt);
-		Z_assemble_IP_loc_A1(Zt, map_idxs_kt[i], Zti_view);
-		Et_assemble_IP_loc_A1(omega, map_idxs_kt[i], omega_i_view, t);
+		#pragma omp for schedule(static)
+		for (int pt = 0; pt < n_pat; ++pt)
+		{
+			const Eigen::VectorXi & mask = map_idxs_kt[patterns.rep[pt]];
+			active.clear();
+			for (Eigen::Index s = 0; s < mask.size(); ++s) if (mask(s)) active.push_back(s);
+			const int kt = active.size();
+			const std::vector<int> & subjects = patterns.subjects[pt];
 
-		Eigen::MatrixXd Vi = Zti_view.transpose() * D_hat * Zti_view;   // kt x kt
-		Vi.diagonal() += omega_i_view;
+			Vi.resize(kt, kt);
+			for (int b = 0; b < kt; ++b)
+				for (int a = 0; a < kt; ++a)
+					Vi(a, b) = V(active[a], active[b]);
 
-		auto Xi = X.block(off[i], 0, kt, p);
-		auto yi = y.segment(off[i], kt);
+			Eigen::LLT<Eigen::MatrixXd> llt(Vi);
+			if (llt.info() != Eigen::Success) continue;   // skip subjects with a degenerate V_i
 
-		Eigen::LLT<Eigen::MatrixXd> llt(Vi);
-		if (llt.info() != Eigen::Success) continue;   // skip subjects with a degenerate V_i
+			// X_i is sparse. Either solve against a dense copy of each X_i
+			// (kt^2 p per subject), or form V_i^{-1} once for the pattern
+			// (kt^3) and multiply it into the sparse X_i (kt nnz(X_i) per
+			// subject) -- whichever is cheaper, judged on the first subject.
+			const double ns = double(subjects.size()), dkt = kt, dp = p;
+			const double nnz = double(Xd.X.middleRows(off[subjects[0]], kt).nonZeros());
+			const bool use_inverse = dkt*dkt*dkt + ns*dkt*nnz < ns*dkt*dkt*dp;
+			if (use_inverse) ViInv = llt.solve(Eigen::MatrixXd::Identity(kt, kt));
 
-		Eigen::MatrixXd ViInvXi = llt.solve(Xi);
-		Eigen::VectorXd ViInvyi = llt.solve(yi);
+			for (int i : subjects)
+			{
+				const auto Xi = Xd.X.middleRows(off[i], kt);
+				auto yi = y.segment(off[i], kt);
 
-		XtVX.noalias() += Xi.transpose() * ViInvXi;
-		XtVy.noalias() += Xi.transpose() * ViInvyi;
+				if (use_inverse)
+				{
+					ViInvXi.noalias() = ViInv * Xi;
+					ViInvyi.noalias() = ViInv * yi;
+				}
+				else
+				{
+					Xi_dense = Xi;
+					ViInvXi = llt.solve(Xi_dense);
+					ViInvyi = llt.solve(yi);
+				}
+
+				XtVX.noalias() += Xi.transpose() * ViInvXi;
+				XtVy.noalias() += Xi.transpose() * ViInvyi;
+			}
+		}
 	}
 
-	beta = XtVX.ldlt().solve(XtVy);
-	r = y - X * beta;
+	Eigen::MatrixXd XtVX = Eigen::MatrixXd::Zero(p, p);
+	Eigen::VectorXd XtVy = Eigen::VectorXd::Zero(p);
+	for (int th = 0; th < n_thr; ++th) { XtVX += XtVX_thr[th]; XtVy += XtVy_thr[th]; }
+
+	beta = solve_normal(XtVX, XtVy);
+	r = y - Xd.X * beta;
 }
 
 //' @param dykstra_n_max Integer. Maximum number of alternating-projection iterations Dykstra's
-//'   algorithm (man/algos.tex, "Dykstra") runs before giving up, per call. Default 10000. When
+//'   algorithm  runs before giving up, per call. Default 10000. When
 //'   \code{verbose=TRUE} and this cap is hit, a "DID NOT CONVERGE" line is printed along with how
 //'   far the last step still moved -- the returned D/Sigma in that case come from a partially
 //'   converged iterate, not Dykstra's actual fixed point.
+//' @param gamma Double. Minimum eigenvalue. Default is 1e-8;
+//' @param n_threads Integer. Number of OpenMP threads to use. Set to 1 if parallelizing at the R level. Default is 1.
+//' @param n_params Integer. Number of delta values on the cross-validation grid used to choose the threshold. Default is 100.
+//' @param delta Double. If non-negative, skips cross-validation and the threshold is \code{delta * sqrt(log(2k))} times each entry's standard
+//'   error. Negative (the default) chooses delta by cross-validation.
+//' @return A list. \code{D} is on the time scale of \code{masterZ}; internally the time columns are
+//'   standardized to mean \code{tbar} and SD \code{s} (both returned), and D is converted back before returning.
+//'   \code{delta} is the delta used, on the same Cai & Liu scale as the \code{delta} argument (NA if
+//'   no thresholding was needed).
 //' @export
 // [[Rcpp::export]]
-Rcpp::List estimate_all(const Eigen::MatrixXd & X,
+Rcpp::List estimate_all(SEXP X,
 				const Eigen::VectorXd & y,
 				const Eigen::MatrixXd & masterZ,
 				const Eigen::MatrixXi & MAP,
 				int n, int k, int t,
 				bool verbose=false,
 				double gamma=1e-4,
-				bool use_individual_threshold=true,
-				int dykstra_n_max=10000)
+				int n_params=100,
+				int dykstra_n_max=10000,
+				int n_threads=1,
+				double delta=-1.0)
 {
 	// Without this, Eigen's own internal multi-threaded matrix products/
-	// decompositions (calc_H_L, estimate_omega_core, whiten_D_Z, ... --
+	// decompositions (calc_H, omega_from_sums, calc_G_Delta, ... --
 	// all called with matrices up to kt x kt) can pick a different thread
 	// count/reduction order from one call to the next, and floating-point
 	// summation isn't associative -- e.g. two back-to-back calls on
 	// IDENTICAL inputs were observed producing different results (see
-	// algo2v2.cpp's estimate_DEbeta, which pins this for the same reason).
-	// In a regime already this numerically delicate (see block_threshold_D/
-	// dykstra's comments), that non-determinism can be the difference
-	// between the delta-grid search landing on a benign near-diagonal D or
-	// one that leaves Sigma badly non-PSD -- i.e. it was previously
-	// possible to get a "huge error" on one run and a fine one on the next
-	// re-run of the exact same case.
-	Eigen::setNbThreads(1);
+	// algo2.cpp's estimate_DEbeta, which pins this for the same reason).
+	// In a regime already this numerically delicate, that non-determinism 
+	// can be the difference between the delta-grid search landing on a 
+	// benign near-diagonal D or one that leaves Sigma badly non-PSD 
+
+	if (n_params < 1) Rcpp::stop("n_params must be at least 1.");
+
+	// Without this the OpenMP loops below (adapt_threshold_D's delta grid,
+	// recalc_beta) would run with whatever thread count happens to be in
+	// effect -- every core by default, or whatever an earlier
+	// estimate_DEbeta call left set.
+	#ifdef _OPENMP
+		omp_set_num_threads(n_threads);
+	#endif
 
 	Eigen::MatrixXd Zt = masterZ.transpose();
 
 	// Prepare mask
 	std::vector<Eigen::VectorXi> map_idxs_kt(n);
-	std::vector<std::vector<int>> map_idxs_2k(n);
     for(int i = 0; i < n; ++i) {
-        // 1. Standard Residual Covariance Mapping (size kt)
+        // Standard Residual Covariance Mapping (size kt)
         map_idxs_kt[i] = Eigen::VectorXi::Zero(k*t);
         for(int j = 0; j < k*t; ++j) {
             if(MAP(i, j) == 1) {
                 map_idxs_kt[i](j) = 1;
             }
         }
-
-        // 2. Random Effects Covariance Mapping (size 2k)
-        for(int c = 0; c < 2*k; ++c) {
-            int node = c / 2;
-            bool has_data = false;
-            for(int time_idx = 0; time_idx < t; ++time_idx) {
-                if(MAP(i, node * t + time_idx) != 0) {
-                    has_data = true; break;
-                }
-            }
-            if(has_data) map_idxs_2k[i].push_back(c);
-        }
     }
+
+	// Missingness must be per visit: at each timepoint a subject has every node or none.
+	// ThresholdScale's N_st and W_i count visits, not node/timepoint slots.
+	for (int i = 0; i < n; ++i)
+		for (int s = 0; s < t; ++s)
+			for (int j = 1; j < k; ++j)
+				if (map_idxs_kt[i](j*t + s) != map_idxs_kt[i](s))
+					Rcpp::stop("DCENt algorithm 1 requires missingness per visit, but subject %d has node 1 %s "
+					           "and node %d %s at timepoint %d. At each timepoint every node must be observed, or none.",
+					           i + 1, map_idxs_kt[i](s) ? "observed" : "missing",
+					           j + 1, map_idxs_kt[i](j*t + s) ? "observed" : "missing", s + 1);
+
+	// X, sparse, with its per-node Gram matrices
+	const FixedDesign Xd(X, map_idxs_kt, k, t);
+	if (y.size() != Xd.X.rows())
+		Rcpp::stop("y has length %d but X has %d rows.", (int)y.size(), (int)Xd.X.rows());
+	const int p = Xd.X.cols();
 
 	if (verbose)
 	{
 		Rcpp::Rcout << "estimate_all: n=" << n << "  k=" << k << "  t=" << t
-		            << "  p=" << X.cols() << "  q=2k=" << 2*k
-		            << "  use_individual_threshold=" << use_individual_threshold
+		            << "  p=" << p << "  q=2k=" << 2*k
 		            << "  gamma=" << gamma << "\n";
 	}
 
-	// Calculate preliminaries (man/algos.tex): H and L, computed once
-	// from the global master design and reused below by estimate_omega
-	// and block_threshold_D/whiten_D_Z, rather than each recomputing it.
-	Eigen::MatrixXd H, L;
-	calc_H_L(Zt, t, H, L);
+	// Calculate preliminaries (man/algos.tex): standardize the time columns,
+	// then H, computed once from the global master design and reused below
+	// by estimate_omega and adapt_threshold_D, rather than each recomputing
+	// it. Everything downstream (G, D, Sigma) uses this standardized Zt.
+	double time_mean = 0.0;
+	const double time_sd = standardize_time(Zt, k, t, &time_mean);
+	Eigen::MatrixXd H;
+	calc_H(Zt, t, H);
 
-	// initial beta estimate
-	Eigen::VectorXd beta = (X.transpose() * X).llt().solve(X.transpose() * y);
-	Eigen::VectorXd r0 = y - X * beta;
-
-	int p = X.cols();
+	// initial beta estimate (OLS; X^T X from the per-node Gram matrices)
+	Eigen::MatrixXd XtX = Eigen::MatrixXd::Zero(p, p);
+	const Eigen::VectorXd ones = Eigen::VectorXd::Ones(k);
+	Xd.add_XtWX(ones, XtX);
+	Eigen::VectorXd beta = solve_normal(XtX, Xd.XtWv(ones, y));
+	Eigen::VectorXd r0 = y - Xd.X * beta;
 
 	std::vector<int> off(n), m(n);
 	{
@@ -788,15 +733,15 @@ Rcpp::List estimate_all(const Eigen::MatrixXd & X,
 	}
 
 	Eigen::VectorXd omega;
-	Eigen::MatrixXd D0;
-	estimate_omega(r0,Zt,off,m,map_idxs_kt,H,omega,D0,n,k,t,p);
+	Eigen::MatrixXd D0, SumRR, Ncount;   // SumRR/Ncount: full-data pairwise sums, reused by the CV below
+	estimate_omega(r0,off,m,map_idxs_kt,H,omega,D0,SumRR,Ncount,n,k,t);
 
 	if (verbose)
 	{
 		// omega sitting at (or very near) its epsilon floor for many/most
 		// nodes, or D0 being wildly larger/smaller than omega, both point
-		// upstream -- at the data itself (a) or at estimate_omega_core's
-		// closed-form estimator (b/c) -- before block_threshold_D/Dykstra
+		// upstream -- at the data itself (a) or at omega_from_sums's
+		// closed-form estimator (b/c) -- before adapt_threshold_D/Dykstra
 		// have touched anything.
 		int n_at_floor = (omega.array() <= 1e-4 * 1.0001).count();
 		Rcpp::Rcout << "  omega: min=" << omega.minCoeff() << "  max=" << omega.maxCoeff()
@@ -805,46 +750,51 @@ Rcpp::List estimate_all(const Eigen::MatrixXd & X,
 	}
 
 	Eigen::MatrixXd G, Delta;
-	whiten_D_Z(Zt,L,omega,D0,G,Delta,k,t);
+	calc_G_Delta(Zt,omega,D0,Ncount,G,Delta,k,t);
 
 	if (verbose)
 	{
 		report_matrix("G", G);
 		report_matrix("Delta", Delta);
-		// whiten_D_Z's comment claims Delta = diag(omega_1,omega_1,...,
-		// omega_K,omega_K) algebraically -- check that directly rather than
-		// trusting it. A large deviation here (beyond floating-point noise)
-		// would point at the L-orientation/sandwich-order convention
-		// breaking down at this K, i.e. an implementation bug (b), not (a)
-		// or (c).
+		// calc_G_Delta's comment claims Delta = (1/T) diag(omega_1,omega_1,
+		// ...,omega_K,omega_K) algebraically -- check that directly rather
+		// than trusting it. A large deviation here (beyond floating-point
+		// noise) would mean Z^T Z != T*I, i.e. the time standardization
+		// didn't take -- an implementation bug.
 		Eigen::VectorXd Delta_expected(2*k);
-		for (int j = 0; j < k; ++j) { Delta_expected(2*j) = omega(j); Delta_expected(2*j+1) = omega(j); }
+		for (int j = 0; j < k; ++j) { Delta_expected(2*j) = omega(j) / double(t); Delta_expected(2*j+1) = omega(j) / double(t); }
 		double delta_dev = (Delta - Eigen::MatrixXd(Delta_expected.asDiagonal())).norm();
-		Rcpp::Rcout << "  Delta deviation from diag(omega broadcast)=" << delta_dev
+		Rcpp::Rcout << "  Delta deviation from diag(omega broadcast)/T=" << delta_dev
 		            << "  (relative to ||Delta||_F=" << Delta.norm() << ")\n";
 	}
 
 	Eigen::MatrixXd C = Eigen::MatrixXd::Zero(2*k, 2*k);
-	block_threshold_D(r0,Zt,H,L,off,m,map_idxs_kt,
-	                  G,      // full-data G, from whiten_D_Z
-	                  Delta,  // full-data Delta, from whiten_D_Z (fixed throughout CV)
+	double delta_used = NA_REAL;   // stays NA if adapt_threshold_D skips thresholding
+	adapt_threshold_D(r0,Zt,H,off,m,map_idxs_kt,
+	                  SumRR,Ncount,
+	                  G,      // full-data G, from calc_G_Delta
 	                  C,      // output variable
-	                  n,k,t,p,
-	                  use_individual_threshold,
+	                  n,k,t,
+					  n_params,
 	                  5, 1234, false,
-	                  verbose);
+	                  verbose,
+	                  delta, &delta_used);
+	// back to the Cai & Liu scale of the delta argument
+	if (!ISNAN(delta_used)) delta_used /= std::sqrt(std::log(2.0 * k));
 
-	// C only determines which entries/blocks survive (S); the actual
-	// values come from re-fitting the un-thresholded G under that hard
-	// support constraint via Dykstra, avoiding double shrinkage.
-	Eigen::MatrixXi S = use_individual_threshold
-	                   ? entry_support(C, k)
-	                   : expand_block_support(block_support(C, k), k);
+	// only the CV needed these
+	SumRR.resize(0, 0);
+	Ncount.resize(0, 0);
 
+	// Support of the thresholded estimate; Dykstra below then finds the
+	// nearest gamma-floored PSD matrix to C itself under that support.
+	Eigen::MatrixXi S = entry_support(C, k);
+
+	
+	int q = 2*k;
 	if (verbose)
 	{
 		report_matrix("C (thresholded G)", C);
-		int q = 2*k;
 		int off_diag_total = q*q - q;
 		int off_diag_survive = S.sum() - q;   // S's diagonal is always 1
 		Rcpp::Rcout << "  support S: " << off_diag_survive << "/" << off_diag_total
@@ -852,34 +802,44 @@ Rcpp::List estimate_all(const Eigen::MatrixXd & X,
 		            << (100.0 * off_diag_survive / std::max(1, off_diag_total)) << "%)\n";
 	}
 
-	Eigen::MatrixXd C_hat;
-	bool converged = dykstra(G, S, C_hat, gamma, 1e-8, dykstra_n_max, verbose);
+	Eigen::MatrixXd D;
+	bool converged = dykstra(C, S, D, gamma, 1e-8, dykstra_n_max, verbose);
 	// Dykstra's PSD-floor step is a global spectral operation, so alternating
 	// it against the support projection leaves small (sometimes ~1e-15) noise
 	// in cells S marked non-support even at convergence -- and never exactly
 	// converges within a finite iteration cap. Re-zero those cells once more
-	// so the returned D is genuinely sparse (Z^TZ, and hence L, is block-
-	// diagonal per node, so this final support projection survives the
-	// L^-T C_hat L^-1 sandwich below without smearing zeros elsewhere).
-	C_hat = project_support(C_hat, S);
-	Eigen::MatrixXd D = calc_D_from_C(C_hat, L);
+	// so the returned D is genuinely sparse.
+	D = project_support(D, S);
 
 	if (verbose)
 	{
-		report_matrix("C_hat (post-Dykstra)", C_hat);
-		report_matrix("D (= L^-T C_hat L^-1)", D);
+		report_matrix("D (post-Dykstra)", D);
 	}
 
 	// Re-calculate Omega and beta, now that D_hat is known.
 	Eigen::VectorXd omega_final = recalc_omega(D0, Zt, D, k, t, verbose);
 	if(verbose)
 	{
-		Rcpp::Rcout << "C_hat" << C_hat.topLeftCorner(std::min<Eigen::Index>(4, C_hat.rows()), std::min<Eigen::Index>(4, C_hat.cols())) << std::endl;
+		Rcpp::Rcout << "D" << D.topLeftCorner(std::min<Eigen::Index>(4, D.rows()), std::min<Eigen::Index>(4, D.cols())) << std::endl;
 		Rcpp::Rcout << "final omega: min=" << omega_final.minCoeff() << "  max=" << omega_final.maxCoeff()
-		            << "  mean=" << omega_final.mean() << "\n" << omega_final << "\n";
+		            << "  mean=" << omega_final.mean() << "\n";// << omega_final << "\n";
 	}
-	Eigen::VectorXd beta_final, r_final;
-	recalc_beta(X, y, Zt, D, omega_final, off, m, map_idxs_kt, beta_final, r_final, n, k, t, p);
+
+	// Small ridge if D is not PD, after omega is
+	// re-estimated (so omega_final uses Dykstra's D as is) and before beta.
+	// D_min_ev/D_PSD report D before the ridge.
+	Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> solver(D, Eigen::EigenvaluesOnly);
+	if (solver.info() != Eigen::Success)
+		Rcpp::stop("estimate_all: eigenvalue computation for D failed.");
+	const double min_eigenvalue = solver.eigenvalues()[0];   // ascending
+	const bool PSD_D = min_eigenvalue > 0.0;
+	if (!PSD_D)
+	{
+		const double ridge = 1e-8 - min_eigenvalue;
+		D.diagonal().array() += ridge;
+		Rcpp::Rcout << "min eigenvalue of D is " << min_eigenvalue << " (gamma is " << gamma
+		            << "); added a ridge of " << ridge << std::endl;
+	}
 	// Broadcast omega_final (length k) out to Et (length k*t, one entry per
 	// node/timepoint slot). Et_assemble_IP_loc_A1 only writes Et_out(idx++)
 	// for entries where map_idxs(s) is truthy, so the "mask" here needs to
@@ -894,8 +854,11 @@ Rcpp::List estimate_all(const Eigen::MatrixXd & X,
 	// of freshly allocated, never-written memory aren't stable run to run.
 	Eigen::VectorXd Et(k*t);
 	Et_assemble_IP_loc_A1(omega_final, Eigen::VectorXi::Constant(k*t,1), Et, t);
-	Eigen::MatrixXd V = Zt.transpose() * D * Zt;
+	Eigen::MatrixXd V = calc_ZtDZ(Zt, D, k, t);
 	V.diagonal() += Et;
+
+	Eigen::VectorXd beta_final, r_final;
+	recalc_beta(Xd, y, V, off, m, map_idxs_kt, beta_final, r_final, n, p);
 
 	Eigen::MatrixXd E_out = Eigen::MatrixXd::Zero(k,k);
 	E_out.diagonal() = omega_final;
@@ -908,10 +871,19 @@ Rcpp::List estimate_all(const Eigen::MatrixXd & X,
 		report_matrix("Sigma (final V)", V);
 	}
 
+	// D back on the master design's time scale (everything above, including
+	// D_min_ev/D_PSD, is on the standardized one; Sigma is the same on both)
+	D = unstandardize_D(D, time_sd, time_mean, k);
+
 	return(Rcpp::List::create(Rcpp::Named("Sigma")=V,
 		Rcpp::Named("E") = E_out,
 		Rcpp::Named("D") = D,
 		Rcpp::Named("beta") = beta_final,
 		Rcpp::Named("MAP")= MAP,
-		Rcpp::Named("converged")=converged));
+		Rcpp::Named("converged")=converged,
+		Rcpp::Named("s")=time_sd,
+		Rcpp::Named("tbar")=time_mean,
+	  Rcpp::Named("D_PSD")=PSD_D,
+		Rcpp::Named("D_min_ev")=min_eigenvalue,
+		Rcpp::Named("delta")=delta_used));
 }
