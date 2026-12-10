@@ -883,7 +883,7 @@ Rcpp::List estimate_all(SEXP X,
 		Rcpp::Named("converged")=converged,
 		Rcpp::Named("s")=time_sd,
 		Rcpp::Named("tbar")=time_mean,
-	    Rcpp::Named("D_PSD")=PSD_D,
+	  Rcpp::Named("D_PSD")=PSD_D,
 		Rcpp::Named("D_min_ev")=min_eigenvalue,
 		Rcpp::Named("delta")=delta_used));
 }
